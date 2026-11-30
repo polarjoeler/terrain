@@ -10,7 +10,11 @@ type Series = { granularity: Grain; buckets: string[]; providers: Provider[]; st
 const PALETTE = ["var(--color-cyan)", "var(--color-orange)", "var(--color-mint)", "var(--color-lilac)", "#e8c468", "#e88fb0"];
 const GRAINS = [["year", "Year"], ["quarter", "Quarter"], ["month", "Month"]] as const;
 // PSPs we always surface on the main chart even if they're not in the volume top-N (Joel, 2026-11-05).
-const PSP_PINS = ["Peach Payments", "PayGate", "Paystack"];
+// Stitch added 2026-11-30 (Joel): it is ZA's #4 gateway by stores, but the three pins took half the
+// six lines and pushed it out. With four pins, ZA's two remaining slots go to PayFast and Yoco, so
+// PayPal (ZA #3 by volume) is the one that drops — Joel's call: "if we have to get rid of one, scrap
+// PayPal". KE/NG don't change, since Stitch isn't present there.
+const PSP_PINS = ["Peach Payments", "PayGate", "Paystack", "Stitch"];
 const MAX_LINES = 6;
 
 function fmtBucket(iso: string, g: Grain, first: boolean): string {
@@ -220,7 +224,7 @@ export function ProviderAdoptionChart({ country, platform }: { country: string; 
           <div className="grid h-64 place-items-center text-sm text-orange">{err}</div>
         ) : (
           <div className="space-y-5">
-            <AdoptionPanel series={data} type="PSP" title="Payment gateways · PSP" hint="The acquirers/gateways — Peach Payments, PayGate and Paystack are always shown." metric={metric} view={view} pins={PSP_PINS} />
+            <AdoptionPanel series={data} type="PSP" title="Payment gateways · PSP" hint="The acquirers/gateways — Peach Payments, PayGate, Paystack and Stitch are always shown." metric={metric} view={view} pins={PSP_PINS} />
             <div className="grid gap-5 lg:grid-cols-2">
               <AdoptionPanel series={data} type="BNPL" title="Buy-now-pay-later · BNPL" hint="Instalment credit (Payflex, PayJustNow, Mobicred…)." metric={metric} view={view} />
               <AdoptionPanel series={data} type="APM" title="Alt. methods · APM" hint="Wallets, EFT & rails (Ozow, SnapScan, Apple Pay…)." metric={metric} view={view} />
