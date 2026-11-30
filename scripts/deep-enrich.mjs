@@ -11,6 +11,7 @@
  *
  *   node --env-file=.env.local scripts/deep-enrich.mjs [--country ZA] [--limit 2000] [--concurrency 8] [--dry]
  *   node --env-file=.env.local scripts/deep-enrich.mjs --platform woocommerce --dry   # preview one CMS
+ *   node --env-file=.env.local scripts/deep-enrich.mjs --platform shopify --order priority   # biggest first
  *
  * Non-destructive: theme fills only when empty; plugins/technologies/subscription_tools UNION with
  * existing (never drop a StoreLeads/probe value). Always banks homepage_text + stamps deep_enriched_at.
@@ -25,6 +26,13 @@ const CONC = Number(arg("--concurrency", 8));
 const REPROBE_DAYS = Number(arg("--reprobe-days", 90));
 const cArg = arg("--country", null);
 const platArg = (arg("--platform", null) || "").toLowerCase() || null;
+// Queue order for a single --platform run. `newest` (default) = freshest discoveries first.
+// `priority` = biggest stores first by the shared size score (store_priority.account_score, see
+// scripts/build-priority.mjs). Two machines on two IPs can share one Shopify backlog this way with
+// almost no overlap: Lucy takes it newest-first, Rex priority-first. A store both happen to pick
+// costs one wasted fetch; both stamp deep_enriched_at, so nothing is written twice wrongly.
+const ORDER_ARG = (arg("--order", "newest") || "newest").toLowerCase();
+if (!["newest", "priority"].includes(ORDER_ARG)) { console.error(`--order must be newest|priority (got ${ORDER_ARG})`); process.exit(2); }
 // Targeted re-scrape of a named set (e.g. the marquee giants), bypassing the platform/country/reprobe
 // gates — it fetches exactly these domains whatever their platform or last-enriched date.
 const DOMAINS = (arg("--domains", "") || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -140,7 +148,9 @@ async function main() {
       ? await sql`
           SELECT domain, platform, theme, plugins, technologies, subscription_tools
           FROM imported_stores WHERE ${whereCond}
-          ORDER BY discovered_at DESC NULLS LAST
+          ORDER BY ${ORDER_ARG === "priority"
+            ? sql`(SELECT p.account_score FROM store_priority p WHERE p.domain = imported_stores.domain) DESC NULLS LAST,`
+            : sql``} discovered_at DESC NULLS LAST
           LIMIT ${LIMIT}`
       : await sql`
           WITH cand AS (
