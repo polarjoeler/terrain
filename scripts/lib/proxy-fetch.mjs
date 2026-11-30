@@ -18,6 +18,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
+import zlib from "node:zlib";
 
 export const DEFAULT_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
@@ -34,6 +35,9 @@ export function loadProxies(path = process.env.STORE_PROBE_PROXY_FILE) {
   }
   return out;
 }
+
+// gzip + brotli are what Shopify and Cloudflare serve; deflate is rare and decoded too.
+const ACCEPT_ENCODING = "gzip, deflate, br";
 
 export const pickProxy = (pool) => (pool.length ? pool[Math.floor(Math.random() * pool.length)] : null);
 
@@ -87,7 +91,12 @@ export function closeAgents() {
 
 /* ---- the GET ------------------------------------------------------------- */
 /**
- * @returns {Promise<{status:number, url:string, contentType:string, poweredBy:string, text:string}|null>}
+ * Asks for gzip/brotli and decodes it here, so callers still get plain text. Until 2026-11-30 this
+ * sent no Accept-Encoding and every lane paid for uncompressed bodies over the Webshare fleet:
+ * homepages ~359KB raw vs ~64KB gzipped (us-enrichment-pilot), and products.json compresses further.
+ * maxBytes caps the DECODED body, as before. A caller can still pin an encoding via opts.headers.
+ *
+ * @returns {Promise<{status:number, url:string, contentType:string, poweredBy:string, text:string, wireBytes:number}|null>}
  *          null on a network-level failure (DNS, TLS, timeout, dead proxy).
  *          A non-2xx response is RETURNED, not nulled — callers distinguish 404 from unreachable.
  */
@@ -109,7 +118,7 @@ export function fetchText(url, opts = {}) {
         ? {
             host: pp.hostname, port: Number(pp.port) || 80, method, path: u.href,
             headers: {
-              Host: u.host, "User-Agent": ua, "Accept-Language": "en", ...extra,
+              Host: u.host, "User-Agent": ua, "Accept-Language": "en", "Accept-Encoding": ACCEPT_ENCODING, ...extra,
               ...(pp.username ? { "Proxy-Authorization": "Basic " + Buffer.from(
                 `${decodeURIComponent(pp.username)}:${decodeURIComponent(pp.password)}`).toString("base64") } : {}),
             },
@@ -117,7 +126,7 @@ export function fetchText(url, opts = {}) {
         : {
             host: u.hostname, port: u.port || (u.protocol === "http:" ? 80 : 443),
             method, path: u.pathname + u.search,
-            headers: { "User-Agent": ua, "Accept-Language": "en", Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", ...extra },
+            headers: { "User-Agent": ua, "Accept-Language": "en", Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Encoding": ACCEPT_ENCODING, ...extra },
             agent: u.protocol === "http:" ? undefined : agentFor(proxy),
             servername: u.hostname,
           },
@@ -131,14 +140,27 @@ export function fetchText(url, opts = {}) {
           resolve(fetchText(next, { ...opts, redirects: redirects - 1 }));
           return;
         }
+        // Decode a compressed body. Flush-on-finish so a body cut short (maxBytes, a dropped
+        // connection) still yields what decoded so far instead of throwing it all away.
+        const enc = String(res.headers["content-encoding"] ?? "").trim().toLowerCase();
+        const decoder = enc === "gzip" || enc === "x-gzip" ? zlib.createGunzip({ finishFlush: zlib.constants.Z_SYNC_FLUSH })
+          : enc === "br" ? zlib.createBrotliDecompress({ finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH })
+          : enc === "deflate" ? zlib.createInflate({ finishFlush: zlib.constants.Z_SYNC_FLUSH })
+          : null;
         const chunks = [];
-        let n = 0;
-        res.on("data", (c) => {
-          n += c.length;
-          if (n <= maxBytes) chunks.push(c);
-          else res.destroy();            // pathological page — keep what we have
+        let n = 0, wire = 0, settled = false;
+        res.on("data", (c) => { wire += c.length; });
+        const src = decoder ? res.pipe(decoder) : res;
+        src.on("data", (c) => {
+          if (n >= maxBytes) return;
+          const keep = Math.min(c.length, maxBytes - n);
+          chunks.push(keep === c.length ? c : c.subarray(0, keep));
+          n += keep;
+          if (n >= maxBytes) { res.destroy(); if (decoder) decoder.destroy(); }   // pathological page — keep what we have
         });
         const done = () => {
+          if (settled) return;
+          settled = true;
           const body = Buffer.concat(chunks).toString("utf8");
           return resolve({
             status: res.statusCode ?? 0,
@@ -154,11 +176,23 @@ export function fetchText(url, opts = {}) {
             // here, at the single place every lane decodes a body, rather than in each writer.
             // Conditional because .replaceAll always allocates, and this runs on every fetch.
             text: body.includes("\u0000") ? body.replaceAll("\u0000", "") : body,
+            wireBytes: wire,   // bytes on the wire (compressed), for bandwidth accounting
           });
         };
-        res.on("end", done);
-        res.on("close", done);
-        res.on("error", done);
+        if (decoder) {
+          // The decoder, not the socket, says when the text is complete: resolving on res "close"
+          // would hand back a body the decoder hasn't flushed yet. A socket that dies mid-body never
+          // ends the pipe, so end the decoder by hand and keep what it can still decode.
+          res.on("close", () => { if (!res.readableEnded && !decoder.destroyed) decoder.end(); });
+          res.on("error", () => { if (!decoder.destroyed) decoder.end(); });
+          decoder.on("end", done);
+          decoder.on("close", done);
+          decoder.on("error", done);   // corrupt stream: keep whatever decoded cleanly
+        } else {
+          res.on("end", done);
+          res.on("close", done);
+          res.on("error", done);
+        }
       },
     );
     req.setTimeout(timeoutMs, () => req.destroy(new Error("timeout")));

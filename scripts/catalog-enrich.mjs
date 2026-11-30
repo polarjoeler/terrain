@@ -5,6 +5,8 @@
  *
  *  Value-ranked, resumable (skips stores already enriched), bounded worker pool.
  *   node --env-file=.env.local scripts/catalog-enrich.mjs [--limit 3000] [--all] [--country ZA,KE]
+ *   node … scripts/catalog-enrich.mjs --dry --limit 5000   # show the queue split, fetch nothing
+ *   node … scripts/catalog-enrich.mjs --migrate            # add the refusal back-off columns (once)
  *   node … scripts/catalog-enrich.mjs --recheck --all   # re-enrich rows the old (buggy) pass got wrong
  *   node … scripts/catalog-enrich.mjs --fp --limit 500  # (re)fingerprint ZA/KE/NG catalogues
  *   node … scripts/catalog-enrich.mjs --fp --domains a.co.za,b.co.za  # fingerprint named stores now
@@ -23,6 +25,10 @@ const ALL = process.argv.includes("--all");
 // left alone, so the re-run only touches the ~6k broken rows, not the whole fleet.
 const RECHECK = process.argv.includes("--recheck");
 const FP = process.argv.includes("--fp");
+const DRY = process.argv.includes("--dry");   // print the queue it would work, fetch nothing
+// --migrate adds the refusal back-off columns (catalog_refusals, catalog_retry_at) and exits. Until
+// they exist the lane runs exactly as before, so deploy and migration can happen in either order.
+const MIGRATE = process.argv.includes("--migrate");
 const li = process.argv.indexOf("--limit");
 const LIMIT = ALL ? 0 : li > -1 ? Number(process.argv[li + 1]) : 3000;
 // --country ZA,KE,NG,… scopes the backfill to the markets we sell into (the launch metric is
@@ -39,6 +45,25 @@ const DOMAINS = di > -1 ? process.argv[di + 1].split(",").map((d) => d.trim().to
 // Override with --concurrency N / --pause MS.
 const flagNum = (name, dflt) => { const i = process.argv.indexOf(name); return i > -1 ? Number(process.argv[i + 1]) : dflt; };
 const POOL = 6;
+// --global-share F: the default queue reserves this share of each run for stores OUTSIDE ZA/KE/NG.
+// Until 2026-11-30 the queue was ZA/KE/NG-first with nothing reserved, so a global store was dated
+// only once Africa's undated pile was empty — it never was, and ~1.6% of the ~50-70k global Shopify
+// finds a day got a real launch date on the day they landed. Africa still takes the larger share,
+// and whatever it can't fill (its pile runs dry) goes to global, so nothing is left idle.
+// Applies only to the default undated queue (not --fp, --recheck or --country).
+const GLOBAL_SHARE = Math.min(1, Math.max(0, flagNum("--global-share", 0.35)));
+const FOCUS = ["ZA", "KE", "NG"];
+const SPLIT = !FP && !RECHECK && !COUNTRIES && LIMIT > 0 && GLOBAL_SHARE > 0;
+// Merge two queues in proportion, so a run cut short by its wall-clock cap still did both.
+function interleave(a, b) {
+  const out = [];
+  let i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (j >= b.length || (i < a.length && i / a.length <= j / b.length)) out.push(a[i++]);
+    else out.push(b[j++]);
+  }
+  return out;
+}
 // Webshare fan-out: when STORE_PROBE_PROXY_FILE points at the fleet, every products.json fetch goes
 // out on a RANDOM proxy (one of ~100 IPs), so we're no longer pinned to this machine's single
 // Shopify-edge rate budget (see memory: residential-ip-rate-budget / shopify-crawl-rate-ceiling).
@@ -147,10 +172,33 @@ async function main() {
     // if the column is genuinely absent.
     const [col] = await sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'imported_stores' AND column_name = 'catalog_checked_at'`;
     if (!col) await sql`ALTER TABLE imported_stores ADD COLUMN catalog_checked_at TIMESTAMPTZ`;
+    // Refusal back-off. A retriable failure (429/5xx/timeout, still refused after the in-run
+    // retries) used to leave the store untouched, so the same refusing stores headed the ZA/KE/NG
+    // queue every run: 2026-11-30, 234 of 260 Africa picks refused vs 56 of 140 global. Now each
+    // refusal parks the store 6h × 2^(refusals so far), capped at 14 days, and the queue skips
+    // parked stores; an answer (catalogue or terminal) clears both columns.
+    const backoffCols = await sql`SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'imported_stores' AND column_name IN ('catalog_refusals', 'catalog_retry_at')`;
+    const BACKOFF = backoffCols.length === 2;
+    if (MIGRATE) {
+      if (!BACKOFF) {
+        // Nullable, no default: a catalogue-only change, but it still needs ACCESS EXCLUSIVE for a
+        // moment, so give up fast rather than queue behind a long lane query and block the table.
+        await sql.begin(async (tx) => {
+          await tx`SET LOCAL lock_timeout = '5s'`;
+          await tx`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS catalog_refusals smallint,
+                                               ADD COLUMN IF NOT EXISTS catalog_retry_at timestamptz`;
+        });
+      }
+      console.log(BACKOFF ? "back-off columns already present." : "added catalog_refusals + catalog_retry_at.");
+      return;
+    }
+    const notParked = BACKOFF ? sql`AND (catalog_retry_at IS NULL OR catalog_retry_at <= now())` : sql``;
+    const clearBackoff = BACKOFF ? sql`, catalog_refusals = NULL, catalog_retry_at = NULL` : sql``;
     await ensureFpTable(sql);
     await ensureVendorTable(sql);
     const brandDomains = FP ? loadBrandDomains() : [];
-    const rows = FP && DOMAINS ? await sql`
+    let rows = FP && DOMAINS ? await sql`
       SELECT domain, country FROM imported_stores WHERE domain = ANY(${DOMAINS}::text[])` : FP ? await sql`
       -- Fingerprint backfill / refresh: focus-market stores known to have a catalogue whose
       -- fingerprint is missing or stale. Shopify refuses most products.json reads, so the fetches
@@ -171,16 +219,36 @@ async function main() {
                     WHEN s.plan ILIKE '%plus%' OR s.source = 'manual_marquee' THEN 1 ELSE 2 END,
                (f.domain IS NULL OR f.n_products < 0) DESC,
                s.estimated_monthly_sales DESC NULLS LAST, s.domain
-      ${LIMIT > 0 ? sql`LIMIT ${LIMIT}` : sql``}` : await sql`
+      ${LIMIT > 0 ? sql`LIMIT ${LIMIT}` : sql``}` : !SPLIT ? await undatedQueue(sql``, LIMIT) : null;
+    if (!rows) {
+      const focus = await undatedQueue(sql`AND COALESCE(upper(country) = ANY(${FOCUS}), false)`, Math.round(LIMIT * (1 - GLOBAL_SHARE)));
+      // Global: confirmed Shopify only (the NULL-platform bucket is mostly banked certs that time out),
+      // undated before 'shop_id'-dated (those already carry a usable date), newest finds first so a
+      // new store is dated the day it lands, rotating within a day like the main queue.
+      const global = await sql`
+        SELECT domain, country FROM imported_stores
+        WHERE published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
+          AND activity_tier IS DISTINCT FROM 'not_a_store'
+          AND catalog_checked_at IS NULL AND platform = 'Shopify' ${notParked}
+          AND NOT COALESCE(upper(country) = ANY(${FOCUS}), false)
+        ORDER BY (launched_at IS NULL OR launched_source = 'cert') DESC,
+                 discovered_at::date DESC NULLS LAST, md5(domain || current_date::text)
+        LIMIT ${LIMIT - focus.length}`;
+      console.log(`queue: ${focus.length.toLocaleString()} ZA/KE/NG + ${global.length.toLocaleString()} global (share ${GLOBAL_SHARE})`);
+      rows = interleave(focus, global);
+    }
+    function undatedQueue(scope, limit) {
+      return sql`
       SELECT domain, country FROM imported_stores
       WHERE published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
         AND activity_tier IS DISTINCT FROM 'not_a_store'   -- see the fingerprint query above
         ${RECHECK
           // the two bug signatures: count truncated at the 250 page-limit, or an inflated AOV
           ? sql`AND catalog_checked_at IS NOT NULL AND (product_count >= 250 OR avg_product_price > 2000)`
-          : sql`AND catalog_checked_at IS NULL`}
+          : sql`AND catalog_checked_at IS NULL ${notParked}`}
         AND lower(platform) IS DISTINCT FROM 'woocommerce'   -- Woo has its own probe; products.json is Shopify-only
         ${COUNTRIES ? sql`AND country = ANY(${COUNTRIES})` : sql``}
+        ${scope}
       -- A 'cert' launched_at is a placeholder (usually a renewal), so it ranks as undated and the
       -- earliest product date replaces it below.
       -- Priority for the LAUNCH metric: catalog-enrich fills launched_at (= earliest product date)
@@ -198,9 +266,17 @@ async function main() {
       ORDER BY COALESCE(upper(country) = ANY(ARRAY['ZA','KE','NG']), false) DESC,
                (launched_at IS NULL OR launched_source = 'cert') DESC, COALESCE(platform = 'Shopify', false) DESC,
                discovered_at::date DESC NULLS LAST, md5(domain || current_date::text)
-      ${LIMIT > 0 ? sql`LIMIT ${LIMIT}` : sql``}`;
+      ${limit > 0 ? sql`LIMIT ${limit}` : sql``}`;
+    }
     console.log(`${FP ? "Fingerprinting" : "Catalog-enriching"} ${rows.length.toLocaleString()} stores (concurrency ${CONCURRENCY}${PROXIED ? `, fanned across ${PROXIES.length} proxies` : ", DIRECT single-IP"})…`);
 
+    if (DRY) {
+      const by = {};
+      for (const r of rows) { const c = String(r.country ?? "none").toUpperCase(); by[c] = (by[c] || 0) + 1; }
+      console.log("dry run — top countries:", Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, n]) => `${c} ${n}`).join(" · "));
+      console.log("first 10:", rows.slice(0, 10).map((r) => r.domain).join(", "));
+      return;
+    }
     let i = 0, ok = 0, done = 0, fps = 0, throttled = 0;
     async function worker() {
       while (i < rows.length) {
@@ -216,7 +292,7 @@ async function main() {
                     launched_source = CASE WHEN ${r.launched}::text IS NOT NULL THEN 'earliest_product' ELSE launched_source END,
                     -- A valid products.json IS proof of Shopify — confirm any store still unlabeled.
                     platform = COALESCE(platform, 'Shopify'),
-                    catalog_checked_at = now()
+                    catalog_checked_at = now() ${clearBackoff}
                     WHERE domain = ${domain}`;
           if (wantFp) {
             await upsertFp(sql, domain, buildFp(r.products), r.launched); fps++;
@@ -225,21 +301,27 @@ async function main() {
           ok++;
         } else if (!r.retriable) {
           // Terminal (not Shopify / gone) — mark done so we don't keep trying it.
-          await sql`UPDATE imported_stores SET catalog_checked_at = now() WHERE domain = ${domain}`;
+          await sql`UPDATE imported_stores SET catalog_checked_at = now() ${clearBackoff} WHERE domain = ${domain}`;
           if (wantFp) await upsertFp(sql, domain, EMPTY_FP, null);
         } else if (FP) {
           // Throttled / transient: park it for FP_RETRY_DAYS (an existing fingerprint is kept), so
           // the same refusing stores don't head every run's batch.
           await deferFp(sql, domain, FP_STALE_DAYS - FP_RETRY_DAYS); throttled++;
         } else {
-          throttled++;   // retriable (429/5xx/timeout): leave catalog_checked_at NULL → picked up next run
+          // retriable (429/5xx/timeout): leave catalog_checked_at NULL so it comes back, but park it
+          // first (see BACKOFF) so chronic refusers stop heading every run. RHS reads the OLD count:
+          // 6h, 12h, 1d, 2d, 4d, 8d, then 14d.
+          if (BACKOFF) await sql`UPDATE imported_stores SET catalog_refusals = LEAST(COALESCE(catalog_refusals, 0) + 1, 30),
+              catalog_retry_at = now() + LEAST(interval '6 hours' * power(2, COALESCE(catalog_refusals, 0)), interval '14 days')
+              WHERE domain = ${domain}`;
+          throttled++;
         }
         if (++done % 200 === 0) process.stdout.write(`\r  ${done}/${rows.length}  (${ok} with catalog)`);
         await sleep(PAUSE_MS);
       }
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-    console.log(`\n✓ Done. ${ok}/${rows.length} returned a product catalogue; ${fps} fingerprinted${FP ? `, ${throttled} throttled (retry in ${FP_RETRY_DAYS}d)` : `, ${throttled} refused or unreachable (retry next run)`}.`);
+    console.log(`\n✓ Done. ${ok}/${rows.length} returned a product catalogue; ${fps} fingerprinted${FP ? `, ${throttled} throttled (retry in ${FP_RETRY_DAYS}d)` : `, ${throttled} refused or unreachable (${BACKOFF ? "parked, retry in 6h–14d" : "retry next run"})`}.`);
   } finally {
     await sql.end();
     closeAgents();   // keep-alive proxy sockets would otherwise hold the process open
