@@ -18,8 +18,8 @@ export default async function BrandsPage({ searchParams }: { searchParams: Promi
     <div className="mx-auto max-w-5xl">
       <h1 className="font-display text-2xl text-cream">Brands</h1>
       <p className="mt-1 max-w-2xl text-sm text-cream/55">
-        Find every store that sells a brand. Read from each store&rsquo;s own product catalogue, so a brand
-        shows up only where its products are actually listed.
+        Find every store that sells a brand: read from each store&rsquo;s product catalogue, and from the brands
+        it lists on its homepage alongside others.
       </p>
 
       <form action="/brands" className="mt-5 flex max-w-md gap-2">
@@ -52,7 +52,7 @@ export default async function BrandsPage({ searchParams }: { searchParams: Promi
       </section>
 
       <p className="mt-3 text-xs text-cream/40">
-        Coverage so far: {cov.brands.toLocaleString()} brands across {cov.stores.toLocaleString()}{" "}stores whose catalogue we&rsquo;ve read.
+        Coverage so far: {cov.brands.toLocaleString()} brands across {cov.stores.toLocaleString()}{" "}stores we&rsquo;ve read.
         It grows every week as more catalogues are read.
       </p>
     </div>

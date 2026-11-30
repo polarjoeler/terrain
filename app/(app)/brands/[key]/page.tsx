@@ -27,15 +27,24 @@ function StoreRow({ s }: { s: BrandStore }) {
         <a href={`https://${s.domain}`} target="_blank" rel="noopener noreferrer" className="block truncate font-mono text-[11px] text-cream/40 hover:underline">{s.domain}</a>
       </div>
       <span className="w-24 shrink-0 text-xs text-cream/50">{s.platform ?? "—"}</span>
-      <div className="w-44 shrink-0">
-        <div className="flex justify-between font-mono text-[11px] text-cream/55">
-          <span>{s.products.toLocaleString()} products</span>
-          <span title="Share of the store's catalogue">{pct(s.share)}</span>
+      {s.source === "site" ? (
+        <div className="w-44 shrink-0 text-[11px] text-cream/55">
+          <span className="rounded-full border border-cream/15 px-2 py-0.5" title="The store names this brand among others on its homepage. We haven't read its product catalogue.">Named on their site</span>
         </div>
-        <div className="mt-1 h-1 rounded-full bg-cream/10" aria-hidden>
-          <div className="h-1 rounded-full bg-orange-soft/70" style={{ width: pct(s.share) }} />
+      ) : (
+        <div className="w-44 shrink-0">
+          <div className="flex justify-between font-mono text-[11px] text-cream/55">
+            <span>{s.products.toLocaleString()} products</span>
+            <span title="Share of the store's catalogue">{pct(s.share)}</span>
+          </div>
+          <div className="mt-1 h-1 rounded-full bg-cream/10" aria-hidden>
+            <div className="h-1 rounded-full bg-orange-soft/70" style={{ width: pct(s.share) }} />
+          </div>
         </div>
-      </div>
+      )}
+      {s.snippet && (
+        <p className="w-full basis-full truncate text-[11px] text-cream/40" title={s.snippet}>&ldquo;…{s.snippet}…&rdquo;</p>
+      )}
     </li>
   );
 }
@@ -83,8 +92,9 @@ export default async function BrandPage({ params }: { params: Promise<{ key: str
       </section>
 
       <p className="mt-3 text-xs text-cream/40">
-        From the product catalogues we&rsquo;ve read. A store missing here may sell the brand but not have been read yet.
-        Click a store to open it in Leads.
+        Two sources: the product catalogues we&rsquo;ve read (with a product count), and stores that name the brand among
+        several others on their homepage (&ldquo;Named on their site&rdquo;, with the words we found). A store missing here may
+        sell the brand but not have been read yet. Click a store to open it in Leads.
       </p>
     </div>
   );
