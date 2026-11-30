@@ -11,9 +11,9 @@
     </array>
     <key>WorkingDirectory</key>
     <string>/Users/joel/storepulse</string>
-    <!-- LUCY ONLY. Daily Shopify homepage deep-enrich over the Rain residential IP (2nd Shopify-edge
-         budget). Direct fetch, ~1,200/day pace. The one lane that turns the Rain line into real extra
-         throughput — Rex can't run it (home IP is already saturated by its own Shopify work). -->
+    <!-- LUCY. Daily Shopify homepage deep-enrich over the Rain residential IP (2nd Shopify-edge
+         budget). Direct fetch, ~1,200/day pace, newest-first. Rex runs the same lane biggest-first on
+         the home IP (com.tembo.deep-enrich-shopify-rex.plist); see deep-enrich-shopify.sh. -->
     <key>StartInterval</key>
     <integer>86400</integer>
     <key>RunAtLoad</key>

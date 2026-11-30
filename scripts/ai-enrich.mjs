@@ -31,12 +31,18 @@ const MODEL = "claude-haiku-4-5-20251001";
 const DRY = process.argv.includes("--dry");
 const ALL = process.argv.includes("--all");
 const limArg = process.argv.indexOf("--limit");
-const LIMIT = ALL ? null : limArg > -1 ? Number(process.argv[limArg + 1]) : 200;
+// --all lifts the default cap; an explicit --limit still wins. (Before 2026-11-30 --all ignored
+// --limit, so the cron's "--all --limit 6000" batches selected the whole backlog, 1.89M stores, in
+// one run that lasted weeks: its focus-first order and deadline never applied again, and stores
+// discovered after the selection, African ones included, waited for the whole list to finish.)
+const LIMIT = limArg > -1 ? Number(process.argv[limArg + 1]) : ALL ? null : 200;
 // --country KE,NG restricts enrichment to those markets (new imports rank last by
 // sales, so a plain --limit run never reaches them). Comma-separated, case-insensitive.
 const cIdx = process.argv.indexOf("--country");
 const COUNTRIES = cIdx > -1 && process.argv[cIdx + 1] ? process.argv[cIdx + 1].toUpperCase().split(",") : null;
-const CONCURRENCY = 5;
+// Stores in flight at once (each = a products.json + homepage fetch, then one LLM call). The cron sets
+// AI_ENRICH_CONC; it used to be ignored (hard-coded 5).
+const CONCURRENCY = Math.max(1, Number(process.env.AI_ENRICH_CONC) || 5);
 
 const TAXONOMY = [
   "Apparel", "Home & Garden", "Beauty & Fitness", "Food & Drink", "Sports",
@@ -224,7 +230,7 @@ async function main() {
     process.exit(2);
   }
   if (!DRY) console.log(LOCAL_LLM_URL ? `backend: LOCAL ${LOCAL_LLM_MODEL} @ ${LOCAL_LLM_URL}` : `backend: PAID Anthropic ${MODEL}`);
-  const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: CONCURRENCY + 1,
+  const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: Math.min(CONCURRENCY, 4) + 1,   // one short UPDATE per store; never a pool per worker (pooler ~25 conns total)
     // Per-connection timeouts: a wedged write self-terminates in ≤2min instead of holding a row lock
     // for ages and freezing the table behind a queued ALTER (the 2026-10-29 lock jam).
     connection: { statement_timeout: 120000, idle_in_transaction_session_timeout: 120000, lock_timeout: 5000 } });
@@ -256,16 +262,18 @@ async function main() {
     if (!rows.length) { console.log("Nothing to enrich — all live stores already have category + description."); return; }
     console.log(`Enriching ${rows.length} store(s)${DRY ? " [DRY]" : ""} at concurrency ${CONCURRENCY}…\n`);
 
-    let done = 0, aiCount = 0;
-    for (let i = 0; i < rows.length; i += CONCURRENCY) {
-      const batch = rows.slice(i, i + CONCURRENCY);
-      const results = await Promise.all(batch.map((r) => processStore(sql, r).catch((e) => {
-        console.log(`  ! ${r.domain}: ${e.message}`); return { ai: 0 };
-      })));
-      done += batch.length;
-      aiCount += results.reduce((s, r) => s + r.ai, 0);
-      if (done % 25 === 0 || done === rows.length) console.log(`— ${done}/${rows.length} (${aiCount} categorised)`);
-    }
+    // A worker pool, not lockstep batches: each worker takes the next store as soon as it finishes,
+    // so one slow site no longer holds up the stores beside it.
+    let done = 0, aiCount = 0, next = 0;
+    const worker = async () => {
+      while (next < rows.length) {
+        const r = rows[next++];
+        const res = await processStore(sql, r).catch((e) => { console.log(`  ! ${r.domain}: ${e.message}`); return { ai: 0 }; });
+        done++; aiCount += res.ai;
+        if (done % 25 === 0 || done === rows.length) console.log(`— ${done}/${rows.length} (${aiCount} categorised)`);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, rows.length) }, worker));
     console.log(`\nDone. ${done} processed, ${aiCount} categorised via AI.`);
   } finally { await sql.end(); }
 }
