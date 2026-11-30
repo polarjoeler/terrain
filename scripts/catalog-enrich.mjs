@@ -5,6 +5,7 @@
  *
  *  Value-ranked, resumable (skips stores already enriched), bounded worker pool.
  *   node --env-file=.env.local scripts/catalog-enrich.mjs [--limit 3000] [--all] [--country ZA,KE]
+ *   node … scripts/catalog-enrich.mjs --dry --limit 5000   # show the queue split, fetch nothing
  *   node … scripts/catalog-enrich.mjs --recheck --all   # re-enrich rows the old (buggy) pass got wrong
  *   node … scripts/catalog-enrich.mjs --fp --limit 500  # (re)fingerprint ZA/KE/NG catalogues
  *   node … scripts/catalog-enrich.mjs --fp --domains a.co.za,b.co.za  # fingerprint named stores now
@@ -23,6 +24,7 @@ const ALL = process.argv.includes("--all");
 // left alone, so the re-run only touches the ~6k broken rows, not the whole fleet.
 const RECHECK = process.argv.includes("--recheck");
 const FP = process.argv.includes("--fp");
+const DRY = process.argv.includes("--dry");   // print the queue it would work, fetch nothing
 const li = process.argv.indexOf("--limit");
 const LIMIT = ALL ? 0 : li > -1 ? Number(process.argv[li + 1]) : 3000;
 // --country ZA,KE,NG,… scopes the backfill to the markets we sell into (the launch metric is
@@ -39,6 +41,25 @@ const DOMAINS = di > -1 ? process.argv[di + 1].split(",").map((d) => d.trim().to
 // Override with --concurrency N / --pause MS.
 const flagNum = (name, dflt) => { const i = process.argv.indexOf(name); return i > -1 ? Number(process.argv[i + 1]) : dflt; };
 const POOL = 6;
+// --global-share F: the default queue reserves this share of each run for stores OUTSIDE ZA/KE/NG.
+// Until 2026-11-30 the queue was ZA/KE/NG-first with nothing reserved, so a global store was dated
+// only once Africa's undated pile was empty — it never was, and ~1.6% of the ~50-70k global Shopify
+// finds a day got a real launch date on the day they landed. Africa still takes the larger share,
+// and whatever it can't fill (its pile runs dry) goes to global, so nothing is left idle.
+// Applies only to the default undated queue (not --fp, --recheck or --country).
+const GLOBAL_SHARE = Math.min(1, Math.max(0, flagNum("--global-share", 0.35)));
+const FOCUS = ["ZA", "KE", "NG"];
+const SPLIT = !FP && !RECHECK && !COUNTRIES && LIMIT > 0 && GLOBAL_SHARE > 0;
+// Merge two queues in proportion, so a run cut short by its wall-clock cap still did both.
+function interleave(a, b) {
+  const out = [];
+  let i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (j >= b.length || (i < a.length && i / a.length <= j / b.length)) out.push(a[i++]);
+    else out.push(b[j++]);
+  }
+  return out;
+}
 // Webshare fan-out: when STORE_PROBE_PROXY_FILE points at the fleet, every products.json fetch goes
 // out on a RANDOM proxy (one of ~100 IPs), so we're no longer pinned to this machine's single
 // Shopify-edge rate budget (see memory: residential-ip-rate-budget / shopify-crawl-rate-ceiling).
@@ -150,7 +171,7 @@ async function main() {
     await ensureFpTable(sql);
     await ensureVendorTable(sql);
     const brandDomains = FP ? loadBrandDomains() : [];
-    const rows = FP && DOMAINS ? await sql`
+    let rows = FP && DOMAINS ? await sql`
       SELECT domain, country FROM imported_stores WHERE domain = ANY(${DOMAINS}::text[])` : FP ? await sql`
       -- Fingerprint backfill / refresh: focus-market stores known to have a catalogue whose
       -- fingerprint is missing or stale. Shopify refuses most products.json reads, so the fetches
@@ -171,7 +192,26 @@ async function main() {
                     WHEN s.plan ILIKE '%plus%' OR s.source = 'manual_marquee' THEN 1 ELSE 2 END,
                (f.domain IS NULL OR f.n_products < 0) DESC,
                s.estimated_monthly_sales DESC NULLS LAST, s.domain
-      ${LIMIT > 0 ? sql`LIMIT ${LIMIT}` : sql``}` : await sql`
+      ${LIMIT > 0 ? sql`LIMIT ${LIMIT}` : sql``}` : !SPLIT ? await undatedQueue(sql``, LIMIT) : null;
+    if (!rows) {
+      const focus = await undatedQueue(sql`AND COALESCE(upper(country) = ANY(${FOCUS}), false)`, Math.round(LIMIT * (1 - GLOBAL_SHARE)));
+      // Global: confirmed Shopify only (the NULL-platform bucket is mostly banked certs that time out),
+      // undated before 'shop_id'-dated (those already carry a usable date), newest finds first so a
+      // new store is dated the day it lands, rotating within a day like the main queue.
+      const global = await sql`
+        SELECT domain, country FROM imported_stores
+        WHERE published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
+          AND activity_tier IS DISTINCT FROM 'not_a_store'
+          AND catalog_checked_at IS NULL AND platform = 'Shopify'
+          AND NOT COALESCE(upper(country) = ANY(${FOCUS}), false)
+        ORDER BY (launched_at IS NULL OR launched_source = 'cert') DESC,
+                 discovered_at::date DESC NULLS LAST, md5(domain || current_date::text)
+        LIMIT ${LIMIT - focus.length}`;
+      console.log(`queue: ${focus.length.toLocaleString()} ZA/KE/NG + ${global.length.toLocaleString()} global (share ${GLOBAL_SHARE})`);
+      rows = interleave(focus, global);
+    }
+    function undatedQueue(scope, limit) {
+      return sql`
       SELECT domain, country FROM imported_stores
       WHERE published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
         AND activity_tier IS DISTINCT FROM 'not_a_store'   -- see the fingerprint query above
@@ -181,6 +221,7 @@ async function main() {
           : sql`AND catalog_checked_at IS NULL`}
         AND lower(platform) IS DISTINCT FROM 'woocommerce'   -- Woo has its own probe; products.json is Shopify-only
         ${COUNTRIES ? sql`AND country = ANY(${COUNTRIES})` : sql``}
+        ${scope}
       -- A 'cert' launched_at is a placeholder (usually a renewal), so it ranks as undated and the
       -- earliest product date replaces it below.
       -- Priority for the LAUNCH metric: catalog-enrich fills launched_at (= earliest product date)
@@ -198,9 +239,17 @@ async function main() {
       ORDER BY COALESCE(upper(country) = ANY(ARRAY['ZA','KE','NG']), false) DESC,
                (launched_at IS NULL OR launched_source = 'cert') DESC, COALESCE(platform = 'Shopify', false) DESC,
                discovered_at::date DESC NULLS LAST, md5(domain || current_date::text)
-      ${LIMIT > 0 ? sql`LIMIT ${LIMIT}` : sql``}`;
+      ${limit > 0 ? sql`LIMIT ${limit}` : sql``}`;
+    }
     console.log(`${FP ? "Fingerprinting" : "Catalog-enriching"} ${rows.length.toLocaleString()} stores (concurrency ${CONCURRENCY}${PROXIED ? `, fanned across ${PROXIES.length} proxies` : ", DIRECT single-IP"})…`);
 
+    if (DRY) {
+      const by = {};
+      for (const r of rows) { const c = String(r.country ?? "none").toUpperCase(); by[c] = (by[c] || 0) + 1; }
+      console.log("dry run — top countries:", Object.entries(by).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, n]) => `${c} ${n}`).join(" · "));
+      console.log("first 10:", rows.slice(0, 10).map((r) => r.domain).join(", "));
+      return;
+    }
     let i = 0, ok = 0, done = 0, fps = 0, throttled = 0;
     async function worker() {
       while (i < rows.length) {
