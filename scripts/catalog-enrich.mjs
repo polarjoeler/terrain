@@ -277,11 +277,23 @@ async function main() {
       console.log("first 10:", rows.slice(0, 10).map((r) => r.domain).join(", "));
       return;
     }
-    let i = 0, ok = 0, done = 0, fps = 0, throttled = 0;
-    async function worker() {
+    let i = 0, ok = 0, done = 0, fps = 0, throttled = 0, finished = false;
+    // What each worker is waiting on. If every worker ends up awaiting a promise that holds no socket
+    // or timer, Node empties its event loop and exits 0 mid-run with no error (5,000-store run on
+    // 2026-11-30 stopped at ~2,200 that way), so say where they were stuck and exit non-zero.
+    const phase = [];
+    process.on("beforeExit", () => {
+      if (finished) return;
+      console.error(`\n!! event loop drained at ${done}/${rows.length} — workers were waiting on:`);
+      for (const [w, p] of phase.entries()) console.error(`   worker ${w}: ${p}`);
+      process.exit(2);
+    });
+    async function worker(_, w) {
       while (i < rows.length) {
         const { domain, country } = rows[i++];
+        phase[w] = `fetch ${domain}`;
         const r = await fetchCatalog(domain);
+        phase[w] = `db ${domain} (${r.note ?? "ok"})`;
         const wantFp = FP || FP_MARKETS.includes(String(country ?? "").toUpperCase());
         if (r.note == null) {
           await sql`UPDATE imported_stores SET product_count = ${r.count},
@@ -295,7 +307,9 @@ async function main() {
                     catalog_checked_at = now() ${clearBackoff}
                     WHERE domain = ${domain}`;
           if (wantFp) {
+            phase[w] = `upsertFp ${domain}`;
             await upsertFp(sql, domain, buildFp(r.products), r.launched); fps++;
+            phase[w] = `upsertVendors ${domain}`;
             await upsertVendors(sql, domain, buildVendors(r.products));   // brand index (store_vendors)
           }
           ok++;
@@ -317,10 +331,13 @@ async function main() {
           throttled++;
         }
         if (++done % 200 === 0) process.stdout.write(`\r  ${done}/${rows.length}  (${ok} with catalog)`);
+        phase[w] = "sleep";
         await sleep(PAUSE_MS);
       }
+      phase[w] = "idle (queue empty)";
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    finished = true;
     console.log(`\n✓ Done. ${ok}/${rows.length} returned a product catalogue; ${fps} fingerprinted${FP ? `, ${throttled} throttled (retry in ${FP_RETRY_DAYS}d)` : `, ${throttled} refused or unreachable (${BACKOFF ? "parked, retry in 6h–14d" : "retry next run"})`}.`);
   } finally {
     await sql.end();
