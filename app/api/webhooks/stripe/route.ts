@@ -20,6 +20,12 @@ function iso(unixSeconds: number | null | undefined): string | null {
 }
 
 async function applySubscription(sub: Stripe.Subscription, email?: string | null) {
+  // The Stripe account is shared with other Soko Ventures products (Current bills from it with
+  // metadata.product = "current"). Anything that isn't ours gets acknowledged untouched, or a
+  // Current trial would be upserted into Terrain's subscribers table.
+  const product = sub.metadata?.product;
+  if (product && product !== "terrain" && product !== "radar") return;
+
   // The billing period lives on the subscription item in the current API. Read it off the PLAN
   // item specifically: a subscription with extra seats has a second item, and which one Stripe
   // puts first is not ours to assume.
