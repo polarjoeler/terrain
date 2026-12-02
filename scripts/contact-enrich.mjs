@@ -44,6 +44,7 @@ import postgres from "postgres";
 import { pathToFileURL } from "node:url";
 import os from "node:os";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
+import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const has = (k) => process.argv.includes(k);
@@ -528,12 +529,12 @@ async function crawlStore(store, nextProxy) {
   let fetches = 0, reachable = false, rateLimited = false;
 
   // A GET that treats 429/503 as "come back on another IP", once.
-  const grab = async (path) => {
-    let r = await fetchText(`https://${d}${path}`, { proxy: nextProxy() });
+  const grab = async (path, opts = {}) => {
+    let r = await fetchText(`https://${d}${path}`, { proxy: nextProxy(), ...opts });
     fetches++;
     if (throttled(r) || !r) {
       await sleep(1500 + Math.floor(Math.random() * 2000));
-      r = await fetchText(`https://${d}${path}`, { proxy: nextProxy() });
+      r = await fetchText(`https://${d}${path}`, { proxy: nextProxy(), ...opts });
       fetches++;
     }
     if (VERBOSE) console.log(`    [${d}] ${path}  ${r ? `status=${r.status} bytes=${r.text.length}` : "NULL"}`);
@@ -569,7 +570,11 @@ async function crawlStore(store, nextProxy) {
   // store — so retry once on a different egress before writing the store off. Without this a
   // flaky proxy stamps contact_checked_at on a live store and it drops out of the queue for
   // months (measured: a reachable store reported unreachable on the first pass).
-  const home = await grab("/");
+  // The homepage is also where the store's stack lives (theme, apps, tech), so read it in full:
+  // Shopify app embeds sit up to ~2.5 MB down a large storefront, past the 700 KB default cap
+  // (measured 12-02: the cap hid 12 of 71 embeds on 14 top ZA stores). Bytes, not requests — the
+  // Shopify edge budget counts requests.
+  const home = await grab("/", { maxBytes: 3_000_000 });
   if (!home) return { domain: d, unreachable: true };
   if (throttled(home)) return { domain: d, throttled: true, fetches };
   // Record the storefront's HTTP status on every crawl. It costs nothing — we have already made
@@ -583,9 +588,12 @@ async function crawlStore(store, nextProxy) {
   // published", it's "not open". Recording it as a contact verdict would understate coverage.
   const CLOSED = new Set([401, 402, 403, 423, 451]);
   if (CLOSED.has(home.status)) return { domain: d, closed: true, storefrontHttp, fetches };
+  let stack = null;
   if (home.status >= 200 && home.status < 400 && /html/i.test(home.contentType)) {
     reachable = true;
     absorb(home.text, "/", false);
+    // The deep scan's whole job, from the page already in hand — no second request for it.
+    stack = readStack(home.text, { platform: store.platform, domain: d });
   }
 
   const isShopify = (store.platform || "").toLowerCase() === "shopify";
@@ -626,7 +634,7 @@ async function crawlStore(store, nextProxy) {
 
   return {
     domain: d, reachable, fetches, contacts, name, nameSource, role, phone, wa, form, socials, text,
-    brands, localParts: localParts(), proseName, storefrontHttp,
+    brands, localParts: localParts(), proseName, storefrontHttp, stack,
     best: contacts[0] ?? null,
     // Partial crawl: record nothing, re-queue. A verdict from a throttled crawl is a false negative.
     throttled: rateLimited && !contacts.length,
@@ -842,7 +850,8 @@ async function main() {
       ? sql`(SELECT p.account_score FROM store_priority p WHERE p.domain = imported_stores.domain) DESC NULLS LAST, estimated_monthly_sales DESC NULLS LAST`
       : sql`estimated_monthly_sales DESC NULLS LAST`;
     const rows = DOMAINS.length
-      ? await sql`SELECT domain, name, email, platform, category FROM imported_stores WHERE domain = ANY(${DOMAINS})`
+      ? await sql`SELECT domain, name, email, platform, category, theme, plugins, technologies, subscription_tools
+          FROM imported_stores WHERE domain = ANY(${DOMAINS})`
       : await sql`
         -- Atomic claim-and-take. FOR UPDATE SKIP LOCKED means two workers racing at the same
         -- instant get disjoint sets instead of the same rows; the claim timestamp means a worker
@@ -867,7 +876,7 @@ async function main() {
         FOR UPDATE SKIP LOCKED
           ) c
          WHERE s.domain = c.domain
-     RETURNING s.domain, s.name, s.email, s.platform, s.category`;
+     RETURNING s.domain, s.name, s.email, s.platform, s.category, s.theme, s.plugins, s.technologies, s.subscription_tools`;
 
     if (!rows.length) { console.log("nothing to do — every candidate store has a fresh contact check."); return; }
 
@@ -886,6 +895,25 @@ async function main() {
 
     console.log(`contact-enrich: ${rows.length} store(s) claimed by ${HOST}${platArg ? ` [${platArg}]` : ""}${DRY ? " [DRY]" : ""} · ≤${MAX_FETCHES} fetches each · conc ${CONC}`
       + `${NO_LLM || !LOCAL_LLM_URL ? "" : ` · local LLM ${LOCAL_LLM_MODEL}`}`);
+
+    // The homepage's stack (what deep-enrich reads) rides along on this write and stamps
+    // deep_enriched_at, so the deep lane does not fetch the same page again. Same merge rules as
+    // deep-enrich (lib/storefront-stack.mjs mergeStack). app_signals only once its column exists.
+    const HAS_APP_SIGNALS = (await sql`SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
+    const stackSet = (store, s) => {
+      if (!s) return sql``;
+      const m = mergeStack(store, s);
+      return sql`
+              theme             = ${m.theme},
+              plugins           = ${joinOrNull(m.plugins)},
+              technologies      = ${joinOrNull(m.technologies)},
+              subscription_tools = ${joinOrNull(m.subscription_tools)},
+              homepage_text     = ${m.homepage_text},
+              ${HAS_APP_SIGNALS ? sql`app_signals = ${joinOrNull(m.app_signals)},` : sql``}
+              deep_enriched_at  = now(),`;
+    };
+    let stacked = 0;
 
     const tally = { named: 0, role_targeted: 0, role_generic: 0, form_only: 0, none: 0 };
     let done = 0, unreachable = 0, named = 0, llmCalls = 0, rateLimitHits = 0, closed = 0;
@@ -946,11 +974,13 @@ async function main() {
 
         const t = contactType(r);
         tally[t]++;
+        if (r.stack) stacked++;
         if (t === "named") named++;
         done++;
 
         if (DRY) {
-          console.log(`● ${r.domain}  ${t.padEnd(13)} ${r.best?.email ?? "-"}  name=${r.name ?? "-"}${r.nameSource ? `(${r.nameSource})` : ""}  wa=${r.wa ?? "-"}  [${r.fetches}f]`);
+          console.log(`● ${r.domain}  ${t.padEnd(13)} ${r.best?.email ?? "-"}  name=${r.name ?? "-"}${r.nameSource ? `(${r.nameSource})` : ""}  wa=${r.wa ?? "-"}  [${r.fetches}f]`
+            + (r.stack ? `  theme=${r.stack.theme ?? "-"} apps=${r.stack.appSignals.length} tech=${r.stack.tech.length}` : ""));
         } else {
           // contact_source='manual' = an admin set this store's contact in the lead drawer
           // (app/admin/explore/store-edit-action.ts). The crawl still refreshes the ranked `contacts`
@@ -976,6 +1006,7 @@ async function main() {
               contact_text      = COALESCE(${r.text || null}, contact_text),
               storefront_http   = ${r.storefrontHttp ?? null},
               storefront_checked_at = now(),
+              ${stackSet(store, r.stack)}
               contact_checked_at = now()
             WHERE domain = ${store.domain}`.catch((e) => console.log(`  ! write ${store.domain}: ${e.message}`));
           console.log(`✓ ${r.domain}  →  ${t}${r.best ? `  ${r.best.email}` : ""}${r.name ? `  (${r.name})` : ""}`);
@@ -986,6 +1017,7 @@ async function main() {
 
     const pct = (n) => (done ? `${Math.round((n / done) * 100)}%` : "0%");
     console.log(`\nDone. ${done} store(s), ${unreachable} unreachable, ${closed} closed storefronts (402/403/423), ${rateLimitHits} rate-limited (re-queued), ${llmCalls} local-LLM calls.`);
+    console.log(`  stack read from the homepage for ${stacked} store(s) (theme/apps/tech; deep scan not needed for these)${HAS_APP_SIGNALS ? "" : " — app_signals column absent, signals not stored"}.`);
     if (rateLimitHits > done * 0.1) console.log("  ⚠ >10% rate-limited — raise --delay-ms, lower --concurrency, or check the proxy fleet.");
     console.log(`  named          ${String(tally.named).padStart(6)}  ${pct(tally.named)}   ← reaches a person`);
     console.log(`  role_targeted  ${String(tally.role_targeted).padStart(6)}  ${pct(tally.role_targeted)}   ← owner@/accounts@/press@`);
