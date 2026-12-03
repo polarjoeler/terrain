@@ -13,12 +13,18 @@
  *   node --env-file=.env.local scripts/deep-enrich.mjs --platform woocommerce --dry   # preview one CMS
  *   node --env-file=.env.local scripts/deep-enrich.mjs --platform shopify --order priority   # biggest first
  *
+ * Extraction lives in lib/storefront-stack.mjs, shared with contact-enrich (which reads the same
+ * stack off the homepage it already fetches, and stamps deep_enriched_at so this lane skips it).
+ * Shopify stores now yield their theme (Shopify.theme schema_name) and raw app signals too; the
+ * signals are stored once `--migrate-app-signals` has added the app_signals column.
+ *
  * Non-destructive: theme fills only when empty; plugins/technologies/subscription_tools UNION with
  * existing (never drop a StoreLeads/probe value). Banks homepage_text + stamps deep_enriched_at on every
  * answer; a THROTTLED fetch (429/430) stamps nothing, so the store stays queued for the next run.
  */
 import postgres from "postgres";
-import { platformAddons, looksOdoo, odooInfoApps, ODOO_INFO_PATH } from "./lib/platform-addons.mjs";
+import { looksOdoo, odooInfoApps, ODOO_INFO_PATH } from "./lib/platform-addons.mjs";
+import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 
 const DRY = process.argv.includes("--dry");
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
@@ -71,59 +77,7 @@ async function getPage(domain, ms = 12000, path = "/") {
 }
 const getHtml = async (domain, ms, path) => (await getPage(domain, ms, path)).html;
 
-/* ---- extractors (regex over raw HTML) ------------------------------------- */
-// WordPress/Woo theme + plugins live in asset paths. Works for any WP-based store.
-const wpTheme = (h) => { const m = h.match(/wp-content\/themes\/([a-z0-9_-]+)/i); return m ? m[1].toLowerCase() : null; };
-// Add-on/module slugs — NOT WordPress-only. WP/Woo expose plugins under wp-content/plugins; PrestaShop
-// and Drupal expose modules under /modules/<slug>/ (read only for those platforms — the path is too
-// generic to trust blind). Third-party apps (Klaviyo, Gorgias, …) are caught cross-platform by TECH_FP
-// into `technologies`, so every CMS gets its marketing/reviews/support stack regardless.
-function cmsPlugins(h, platform) {
-  const out = new Set();
-  for (const m of h.matchAll(/wp-content\/plugins\/([a-z0-9_-]+)/gi)) out.add(m[1].toLowerCase());
-  const p = (platform || "").toLowerCase();
-  if (p.includes("presta") || p.includes("drupal")) {
-    for (const m of h.matchAll(/\/modules\/([a-z][a-z0-9_-]{2,40})\//gi)) out.add(m[1].toLowerCase());
-  }
-  return [...out];
-}
-
-// Generic third-party tech/app fingerprints (script hosts + vendor strings) — platform-agnostic.
-const TECH_FP = [
-  [/klaviyo/i, "Klaviyo"], [/mailchimp|list-manage\.com/i, "Mailchimp"], [/omnisend/i, "Omnisend"],
-  [/yotpo/i, "Yotpo"], [/judge\.?me|judgeme/i, "Judge.me"], [/\bloox\b/i, "Loox"], [/okendo/i, "Okendo"],
-  [/gorgias/i, "Gorgias"], [/\btidio\b/i, "Tidio"], [/intercom/i, "Intercom"], [/zendesk/i, "Zendesk"],
-  [/hotjar/i, "Hotjar"], [/googletagmanager|gtag\(/i, "Google Tag Manager"], [/connect\.facebook\.net|fbevents/i, "Meta Pixel"],
-  [/elementor/i, "Elementor"], [/woocommerce/i, "WooCommerce"], [/cdn\.shopify\.com/i, "Shopify"],
-  [/payfast/i, "PayFast"], [/yoco/i, "Yoco"], [/paystack/i, "Paystack"], [/peach\s*payments|peachpayments/i, "Peach Payments"],
-];
-const techFingerprints = (h) => TECH_FP.filter(([re]) => re.test(h)).map(([, name]) => name);
-
-// Subscription tech fingerprints (same vendors as derive/detect — a hit names the tool).
-const SUB_FP = [
-  [/woocommerce[-_]subscriptions/i, "Woo Subscriptions"], [/yith[-_]woocommerce[-_]subscription/i, "YITH Subscriptions"],
-  [/\bsubscriptio\b|sumo[-_]?subscriptions?/i, "Woo Subscriptions"], [/appstle/i, "Appstle"],
-  [/rechargecdn|rechargepayments|recharge[-_]subscription/i, "Recharge"], [/boldapps\.net|bold[-_]subscriptions?/i, "Bold"],
-  [/skio\.com|skio[-_]subscription/i, "Skio"], [/loop[-_]subscriptions?/i, "Loop"], [/smartrr/i, "Smartrr"],
-  [/sealsubscriptions|seal[-_]subscription/i, "Seal"], [/paywhirl/i, "PayWhirl"], [/ordergroove/i, "Ordergroove"],
-];
-const SUB_WORDS = /subscription box(es)?|subscribe (?:&|and) save|\bsubscription service\b|monthly (?:box|delivery|supply)|\bauto[-\s]?ship\b/i;
-function subTools(h) {
-  const t = new Set(SUB_FP.filter(([re]) => re.test(h)).map(([, name]) => name));
-  if (!t.size && SUB_WORDS.test(h)) t.add("Subscription (described)");
-  return [...t];
-}
-
-// Cleaned visible text for the banked blob — strip scripts/styles/tags, collapse whitespace.
-function pageText(h) {
-  return h.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ").replace(/&[a-z]+;/gi, " ").replace(/\s+/g, " ").trim().slice(0, 6000);
-}
-
-const union = (existing, found) => {
-  const e = (existing || "").split(";").map((s) => s.trim()).filter(Boolean);
-  return [...new Set([...e, ...found])];
-};
+/* ---- extractors: scripts/lib/storefront-stack.mjs (shared with contact-enrich) ---- */
 
 async function main() {
   if (!process.env.DATABASE_URL) { console.error("DATABASE_URL not set (--env-file=.env.local)"); process.exit(2); }
@@ -139,6 +93,15 @@ async function main() {
     // rather than freeze the table. Critical now that a 2nd machine (Lucy/Rain) runs this concurrently.
     if (!(await hasCol("homepage_text"))) await ddl(sql`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS homepage_text TEXT`);
     if (!(await hasCol("deep_enriched_at"))) await ddl(sql`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS deep_enriched_at TIMESTAMPTZ`);
+    // app_signals (raw Shopify app embeds + ScriptTag hosts, see lib/storefront-stack.mjs) is created
+    // ONLY by an explicit --migrate-app-signals run: a prod schema change is a deliberate step, not a
+    // side effect of a cron. Until the column exists everything else is still read and written; the
+    // app signals just aren't stored.
+    if (process.argv.includes("--migrate-app-signals")) {
+      if (!(await hasCol("app_signals"))) await ddl(sql`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS app_signals TEXT`);
+      console.log("app_signals column present."); return;
+    }
+    const HAS_APP_SIGNALS = await hasCol("app_signals");
 
     // Default scope: every non-Shopify CMS (own-domain fetch, no Shopify-edge budget).
     const platFilter = platArg
@@ -212,30 +175,24 @@ async function main() {
           continue;
         }
         ok++;
-        // Platform add-ons (Wix apps, Magento modules, OpenCart extensions) from the same page, plus
-        // Odoo's /website/info app list: one extra GET, only on pages that are Odoo.
-        const addons = platformAddons(h, clean(r.domain));
+        // Odoo's /website/info app list: one extra GET, only on pages that are Odoo. Everything else
+        // (theme incl. Shopify's, add-ons, tech, subscriptions, Shopify app signals, banked text)
+        // comes from this one page via the shared reader.
         const odoo = looksOdoo(h, r.platform) ? odooInfoApps(await getHtml(r.domain, 12000, ODOO_INFO_PATH)) : [];
-        const theme = wpTheme(h) || addons.theme;
-        const plugins = [...new Set([...cmsPlugins(h, r.platform), ...addons.plugins, ...odoo])];
-        const tech = techFingerprints(h);
-        const st = subTools(h);
-        if (st.length) subs++;
-        const newTheme = r.theme || theme;                    // fill-if-empty (don't clobber StoreLeads)
-        const newPlugins = union(r.plugins, plugins);
-        if (newPlugins.length > union(r.plugins, []).length) gained++;
-        const newTech = union(r.technologies, tech);
-        const newSubs = union(r.subscription_tools, st);
-        const text = pageText(h);
+        const s = readStack(h, { platform: r.platform, domain: clean(r.domain), extraPlugins: odoo });
+        const m = mergeStack(r, s);
+        if (s.subs.length) subs++;
+        if (m.plugins.length > (r.plugins || "").split(";").filter(Boolean).length) gained++;
         if (DRY) {
-          if (checked <= 12) console.log(`● ${clean(r.domain)} [${r.platform}] theme=${newTheme || "-"} plugins=${newPlugins.length}${newPlugins.length ? " (" + newPlugins.slice(0, 6).join("; ") + ")" : ""} tech=${newTech.length}${st.length ? " SUB→" + st.join(",") : ""}`);
+          if (checked <= 12) console.log(`● ${clean(r.domain)} [${r.platform}] theme=${m.theme || "-"} plugins=${m.plugins.length}${m.plugins.length ? " (" + m.plugins.slice(0, 6).join("; ") + ")" : ""} tech=${m.technologies.length} apps=${s.appSignals.length}${s.subs.length ? " SUB→" + s.subs.join(",") : ""}`);
         } else {
           await sql`UPDATE imported_stores SET
-            theme = ${newTheme},
-            plugins = ${newPlugins.length ? newPlugins.join(";") : null},
-            technologies = ${newTech.length ? newTech.join(";") : null},
-            subscription_tools = ${newSubs.length ? newSubs.join(";") : null},
-            homepage_text = ${text || null},
+            theme = ${m.theme},
+            plugins = ${joinOrNull(m.plugins)},
+            technologies = ${joinOrNull(m.technologies)},
+            subscription_tools = ${joinOrNull(m.subscription_tools)},
+            homepage_text = ${m.homepage_text},
+            ${HAS_APP_SIGNALS ? sql`app_signals = ${joinOrNull(m.app_signals)},` : sql``}
             deep_enriched_at = now()
           WHERE domain = ${clean(r.domain)}`.catch(() => {});
         }
