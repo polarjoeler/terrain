@@ -19,7 +19,9 @@ function db() { return sharedDb(); }
 
 export type FocusStore = {
   domain: string; name: string | null; country: string | null; platform: string | null;
-  category: string | null; estMonthlySales: number | null; productCount: number | null;
+  category: string | null; productCount: number | null;
+  estMonthlySales: number | null;   // in the store's LOCAL currency — show it with localMoney(), never "$"
+  currency: string | null;
 };
 // Each count comes in two parts: CONFIRMED (size known and in a chosen band) and UNKNOWN (fits every
 // other choice but has no size data). Kept apart on purpose — new stores almost never carry a
@@ -41,7 +43,7 @@ const REV: Partial<Record<SizeBand, [number, number]>> = {
 /** Stable cache key for the parts of the focus this snapshot depends on. */
 function keyOf(f: Focus): string {
   const s = (xs: string[]) => [...xs].map((x) => x.toLowerCase()).sort().join(",");
-  return `focus:v2:${s(f.platforms)}|${s(f.countries)}|${s(f.categories)}|${s(f.excludeCategories)}|${s(f.sizeBands)}|${f.unknownSizeOk ? 1 : 0}`;
+  return `focus:v3:${s(f.platforms)}|${s(f.countries)}|${s(f.categories)}|${s(f.excludeCategories)}|${s(f.sizeBands)}|${f.unknownSizeOk ? 1 : 0}`;
 }
 
 export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
@@ -94,8 +96,8 @@ export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
           count(*) FILTER (WHERE unsized AND launched > current_date - 7)::int l7_u
         FROM s`;
     });
-    const top = await sql<{ domain: string; name: string | null; country: string | null; platform: string | null; category: string | null; estimated_monthly_sales: string | null; product_count: number | null }[]>`
-      SELECT domain, name, upper(country) country, platform, category, estimated_monthly_sales, product_count
+    const top = await sql<{ domain: string; name: string | null; country: string | null; platform: string | null; category: string | null; estimated_monthly_sales: string | null; currency: string | null; product_count: number | null }[]>`
+      SELECT domain, name, upper(country) country, platform, category, estimated_monthly_sales, currency, product_count
       FROM imported_stores WHERE ${base} AND (${inBand})
       ORDER BY estimated_monthly_sales DESC NULLS LAST, product_count DESC NULLS LAST LIMIT 5`.catch(() => []);
 
@@ -104,7 +106,7 @@ export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
       launched30: c?.l30 ?? 0, launched30Unknown: c?.l30_u ?? 0, launched7: c?.l7 ?? 0, launched7Unknown: c?.l7_u ?? 0,
       top: top.map((r) => ({
         domain: r.domain, name: r.name, country: r.country, platform: r.platform, category: r.category,
-        estMonthlySales: r.estimated_monthly_sales != null ? Number(r.estimated_monthly_sales) : null, productCount: r.product_count,
+        estMonthlySales: r.estimated_monthly_sales != null ? Number(r.estimated_monthly_sales) : null, currency: r.currency, productCount: r.product_count,
       })),
     };
   }).catch(() => EMPTY);

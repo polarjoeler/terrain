@@ -8,6 +8,7 @@ import { focusPhrase, hasTargeting, matchLevel, rankByFocus, type Focus } from "
 import { providerSlug } from "@/lib/provider-slug";
 import { focusSnapshot, type FocusSnapshot } from "@/lib/focus-data";
 import { marketLabel, marketFlag } from "@/lib/markets";
+import { localMoney } from "@/lib/fx";
 import { weekRead, type Read } from "@/lib/read";
 import { StatChip, LaunchTrend } from "@/app/components/command";
 
@@ -217,8 +218,6 @@ export default async function OverviewPage() {
   );
 }
 
-const usd = (n: number) => (n >= 1e6 ? `$${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}m` : n >= 1e3 ? `$${Math.round(n / 1e3)}k` : `$${Math.round(n)}`);
-
 /** The user's focus, made visible: what they picked (in words, editable), how big that slice is,
  *  what launched in it, and its biggest stores — plus links into the views their goals point at.
  *  Size-unknown stores are shown as their own "+N" rather than folded in (lib/focus-data). */
@@ -267,7 +266,7 @@ function FocusPanel({ focus, snap }: { focus: Focus; snap: FocusSnapshot }) {
                   <span>{s.country ? marketFlag(s.country) : "🌍"}</span>
                   <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-cream">{s.domain}</span>
                   {s.category && <span className="hidden truncate text-[11px] text-cream/40 sm:inline">{s.category}</span>}
-                  <span className="shrink-0 font-mono text-[11px] text-cream/55">{s.estMonthlySales != null ? `${usd(s.estMonthlySales)}/mo est.` : s.productCount != null ? `${s.productCount} products` : ""}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-cream/55">{s.estMonthlySales != null ? `${localMoney(s.estMonthlySales, s.currency, s.country)}/mo est.` : s.productCount != null ? `${s.productCount} products` : ""}</span>
                 </Link>
               </li>
             ))}
