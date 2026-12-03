@@ -173,12 +173,19 @@ function compact(n: number): string {
   return String(Math.round(n));
 }
 
-/** An amount ALREADY in the store's local currency (raw `estimated_monthly_sales`), labelled as such:
- *  R30m, KSh1.2m, ₦4m, "EGP 900k". Never put a "$" on that column: for a rand figure it reads ~18x
- *  too high (the Overview showed Yuppiechef's R30m as $30m). Currency falls back as in toUsd(). */
+/** An amount ALREADY in the given currency, with its symbol: R30m, KSh1.2m, ₦4m, "EGP 900k". Don't pass
+ *  raw `estimated_monthly_sales`: vendor imports hold dollars there, hand-set figures local currency.
+ *  Use usdAsLocal(revExpr) to show a store's revenue. */
 export function localMoney(n: number, currency: string | null | undefined, country: string | null): string {
   const ccy = (currency || CCY_BY_COUNTRY[(country ?? "").toUpperCase()] || "USD").toUpperCase();
   return `${CCY_SYMBOL[ccy] ?? `${ccy} `}${compact(n)}`;
+}
+
+/** A USD figure (revExpr) shown in the store's home currency: 704046 for a ZA store → "R13m". The
+ *  COUNTRY picks the currency, as in bandDisplay(), so a figure reads the same here and in the leads list. */
+export function usdAsLocal(usd: number, country: string | null): string {
+  const ccy = CCY_BY_COUNTRY[(country ?? "").toUpperCase()] ?? "USD";
+  return localMoney(usd / (FX[ccy] ?? 1), ccy, country);
 }
 
 /** The band as a human range in the STORE'S local currency, with the USD range beside it — e.g. a

@@ -8,7 +8,7 @@ import { focusPhrase, hasTargeting, matchLevel, rankByFocus, type Focus } from "
 import { providerSlug } from "@/lib/provider-slug";
 import { focusSnapshot, type FocusSnapshot } from "@/lib/focus-data";
 import { marketLabel, marketFlag } from "@/lib/markets";
-import { localMoney } from "@/lib/fx";
+import { usdAsLocal } from "@/lib/fx";
 import { weekRead, type Read } from "@/lib/read";
 import { StatChip, LaunchTrend } from "@/app/components/command";
 
@@ -266,7 +266,7 @@ function FocusPanel({ focus, snap }: { focus: Focus; snap: FocusSnapshot }) {
                   <span>{s.country ? marketFlag(s.country) : "🌍"}</span>
                   <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-cream">{s.domain}</span>
                   {s.category && <span className="hidden truncate text-[11px] text-cream/40 sm:inline">{s.category}</span>}
-                  <span className="shrink-0 font-mono text-[11px] text-cream/55">{s.estMonthlySales != null ? `${localMoney(s.estMonthlySales, s.currency, s.country)}/mo est.` : s.productCount != null ? `${s.productCount} products` : ""}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-cream/55">{s.estMonthlyUsd != null ? `${usdAsLocal(s.estMonthlyUsd, s.country)}/mo est.` : s.productCount != null ? `${s.productCount} products` : ""}</span>
                 </Link>
               </li>
             ))}
