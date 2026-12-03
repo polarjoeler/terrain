@@ -137,7 +137,7 @@ const PLACEHOLDER_LOCAL = new Set(["example", "examples", "name", "yourname", "y
   "foo", "bar", "baz", "test", "tester", "testing", "abc", "xyz", "aaa", "asdf", "qwerty",
   "myemail", "mymail", "myname", "address", "emailaddress", "changeme", "replaceme", "enter",
   "xxx", "yours", "insert", "nombre", "naam", "ihre"]);
-const EMAIL_JUNK = /(sentry|wixpress|example\.|godaddy|shopify\.com|myshopify|fakedomain|yourdomain|your@|youremail|email@example|no-?reply|donotreply|do-not-reply|placeholder|test@|sample@|domain\.com|sentry\.io|cloudflare|wordpress\.|squarespace|bigcommerce|mailchimp|klaviyo|gorgias|zendesk|intercom|\.png|\.jpe?g|\.gif|\.svg|\.webp|u002f|%40)/i;
+const EMAIL_JUNK = /(sentry|wixpress|example\.|godaddy|shopify\.com|myshopify|fakedomain|yourdomain|your@|youremail|email@example|no-?reply|donotreply|do-not-reply|placeholder|test@|sample@|domain\.com|sentry\.io|cloudflare|wordpress\.|squarespace|bigcommerce|mailchimp|klaviyo|gorgias|zendesk|intercom|\.(png|jpe?g|gif|svg|webp)$|u002f|%40)/i;
 // Free mail: for an SMB in our markets the owner's gmail IS the real contact, so these are
 // accepted — but ONLY from the curated contact surface, never from homepage theme markup, where
 // a third party's address is as likely as the merchant's.
@@ -151,7 +151,7 @@ const ASSET_TLD = /\.(css|m?js|json|map|heic|avif|woff2?|ttf|eot|ico|mp4|pdf)$/i
 const THIRD_PARTY_HOST = new Set([
   "stagheaddesigns.com", "notifyboost.net", "starapps.studio", "reytheme.com", "ryviu.com",
   "scriptsbundle.com", "beeketing.com", "gist-apps.com", "outofthesandbox.com", "qodeinteractive.com",
-  "careox.com", "blonwe.com", "dispensary.com",
+  "careox.com", "blonwe.com", "dispensary.com", "wpthemego.com",
   "mysite.com", "yoursite.com", "website.com", "company.com", "yourstorename.com",
   "email.address", "emailhere.com", "doe.com", "ejemplo.com", "xyz.co.za", "domain.co.za"]);
 
@@ -179,7 +179,10 @@ const pathHosted = (domain) => /^[^/]+\/[^/]/.test(String(domain || "").trim().r
  */
 function importedEmail(raw, storeDomain) {
   const e = String(raw || "").trim().toLowerCase();
-  if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,24}$/.test(e) || EMAIL_JUNK.test(e) || ASSET_TLD.test(e)) return null;
+  // Stricter than the crawl's shape check: a stored value can be a masked address (sa***@****.com), a
+  // display name or a whole `mailto:` href, and none of those characters belong in a real one.
+  if (!/^[^@\s<>"\\:;,()*]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(e) || EMAIL_JUNK.test(e) || ASSET_TLD.test(e)) return null;
+  if (e.startsWith("abuse@")) return null;   // a host's complaints desk: Ecwid prints abuse@company.site on free sites
   if (PLACEHOLDER_LOCAL.has(e.split("@")[0].replace(/[^a-z-]/g, ""))) return null;
   const host = emailHost(e);
   if (sameOrg(host, clean(storeDomain))) return pathHosted(storeDomain) ? null : e;
