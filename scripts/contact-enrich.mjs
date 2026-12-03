@@ -151,8 +151,12 @@ const THIRD_PARTY_HOST = new Set([
   "stagheaddesigns.com", "notifyboost.net", "starapps.studio", "reytheme.com", "ryviu.com",
   "scriptsbundle.com", "beeketing.com", "gist-apps.com", "outofthesandbox.com", "qodeinteractive.com",
   "careox.com", "blonwe.com", "dispensary.com",
-  "mysite.com", "yoursite.com", "website.com", "company.com", "yourstorename.com", "email.com",
-  "email.de", "email.address", "emailhere.com", "doe.com", "ejemplo.com", "xyz.co.za", "domain.co.za"]);
+  "mysite.com", "yoursite.com", "website.com", "company.com", "yourstorename.com",
+  "email.address", "emailhere.com", "doe.com", "ejemplo.com", "xyz.co.za", "domain.co.za"]);
+
+// email.com and email.de are real freemail hosts that themes also use for "your email here", so only
+// the placeholder names seen on them are dropped: autodunerentals@email.com is a merchant.
+const EMAIL_COM_PLACEHOLDER = /^(john|jane|you|your|yours|ur|hi|tu|ton|votre|prenom|recipient|info|contact|veda|chantillon)@email\.(com|de)$/;
 
 const emailHost = (e) => { const m = /@([a-z0-9.-]+\.[a-z]{2,})/i.exec(e || ""); return m ? m[1].toLowerCase() : null; };
 const sameOrg = (host, storeDomain) => {
@@ -178,7 +182,7 @@ function importedEmail(raw, storeDomain) {
   if (PLACEHOLDER_LOCAL.has(e.split("@")[0].replace(/[^a-z-]/g, ""))) return null;
   const host = emailHost(e);
   if (sameOrg(host, clean(storeDomain))) return pathHosted(storeDomain) ? null : e;
-  return THIRD_PARTY_HOST.has(host) ? null : e;
+  return THIRD_PARTY_HOST.has(host) || EMAIL_COM_PLACEHOLDER.test(e) ? null : e;
 }
 
 // Brand-as-mailbox (hello@brand / brand@brand) reaches the shop, not a named person. The store's
