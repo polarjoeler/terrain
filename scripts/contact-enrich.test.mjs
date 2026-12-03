@@ -13,7 +13,7 @@ test("imports: theme and app vendors are not the merchant", () => {
 });
 
 test("imports: placeholders and asset names are not addresses", () => {
-  for (const e of ["ecom-swiper@11.css", "image_250x250@2x.heic", "xxx@xxx.xxx", "contact@mysite.com",
+  for (const e of ["ecom-swiper@11.css", "image_250x250@2x.heic", "logo@2x.gif", "hero@2x.png", "xxx@xxx.xxx", "contact@mysite.com",
     "contact@company.com", "name@xyz.co.za", "someone@yoursite.com", "john@email.com", "yours@email.com", "ihre@email.de", "example@mysite.com"]) {
     assert.equal(importedEmail(e, "flexlab.co.za"), null, e);
   }
@@ -25,7 +25,8 @@ test("imports: a merchant's sister domain, distributor, ISP mailbox or freemail 
   for (const [e, d] of [["info@artofaqua.co.za", "artofaqua.com"], ["hello@fieldbar.com", "fieldbar.co.za"],
     ["sales@rushsports.co.za", "apexbicycles.co.za"], ["terrapod@palm.co.za", "terrapod.co.za"],
     ["dluca@icon.co.za", "dluca.co.za"], ["info@caldeaz.co.za", "caldeaz-store.myshopify.com"],
-    ["shopowner@gmail.com", "someshop.co.za"], ["autodunerentals@email.com", "apogee.hmk.co.ke"]]) {
+    ["shopowner@gmail.com", "someshop.co.za"], ["autodunerentals@email.com", "apogee.hmk.co.ke"],
+    ["order.giftco@gmail.com", "giftco.co.za"]]) {
     assert.equal(importedEmail(e, d), e);
   }
   assert.equal(importedEmail("  Info@ArtOfAqua.co.za ", "artofaqua.com"), "info@artofaqua.co.za");

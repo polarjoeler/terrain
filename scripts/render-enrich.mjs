@@ -32,6 +32,7 @@ import postgres from "postgres";
 import { chromium } from "playwright";
 import { cleanPayments } from "../lib/payments-taxonomy.ts";
 import { VISIBLE_MARKETS } from "../lib/markets.ts";
+import { renderedEmail } from "./lib/store-email.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const DRY = process.argv.includes("--dry");
@@ -148,9 +149,7 @@ async function renderOne(browser, domain) {
     // Per host, so a `$`-anchored pattern means "this host", not "the last host in the list".
     const hostList = [...hosts];
     const pay = PAY_FP.filter((p) => (p.host && hostList.some((h) => p.host.test(h))) || (p.body && p.body.test(html))).map((p) => p.name);
-    // own-domain email first (skip free inboxes), else any
-    const d2 = clean(domain).replace(/^www\./, "");
-    const email = mails.find((m) => m.toLowerCase().endsWith(d2)) || mails.find((m) => !/gmail|yahoo|hotmail|outlook/.test(m)) || mails[0] || null;
+    const email = renderedEmail(mails, domain);
     return { ok: status > 0 && status < 400, status, tech, pay, email, phone: tels[0] || null, challenge: /attention required|cf-browser-verification|just a moment/i.test(html) };
   } catch (e) {
     return { ok: false, status: 0, err: (e.message || "").split("\n")[0], tech: [], pay: [] };
