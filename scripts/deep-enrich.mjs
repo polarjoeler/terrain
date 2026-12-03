@@ -14,7 +14,8 @@
  *   node --env-file=.env.local scripts/deep-enrich.mjs --platform shopify --order priority   # biggest first
  *
  * Non-destructive: theme fills only when empty; plugins/technologies/subscription_tools UNION with
- * existing (never drop a StoreLeads/probe value). Always banks homepage_text + stamps deep_enriched_at.
+ * existing (never drop a StoreLeads/probe value). Banks homepage_text + stamps deep_enriched_at on every
+ * answer; a THROTTLED fetch (429/430) stamps nothing, so the store stays queued for the next run.
  */
 import postgres from "postgres";
 import { platformAddons, looksOdoo, odooInfoApps, ODOO_INFO_PATH } from "./lib/platform-addons.mjs";
@@ -45,15 +46,30 @@ const countries = cArg ? cArg.split(",").map((c) => c.trim().toUpperCase()) : MA
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 const clean = (d) => (d || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
 
-async function getHtml(domain, ms = 12000, path = "/") {
+// A throttle is NOT an answer about the store. 429 is the edge's rate limit; 430 is Shopify's
+// "security rejection" for the same thing. Until 2026-12-02 these fell into "unreachable" and the
+// store was STAMPED deep_enriched_at with nothing written, so it sat out the whole --reprobe-days
+// window (90 days) with no data — and the run's "unreachable" figure hid how hard the IP was
+// being throttled, which is the one number needed to step the daily volume up safely.
+const THROTTLE = new Set([429, 430]);
+// Stop the run after this many throttles in a row: the IP's budget is spent, and every further
+// request only extends the clamp (memory: shopify-crawl-rate-ceiling). Nothing is lost — throttled
+// rows are left unstamped and the next run picks them up.
+const MAX_THROTTLE_STREAK = Number(arg("--max-throttle-streak", 10));
+
+// → { html, status, reason }  reason ∈ ok | throttled | frozen | http | not_html | net
+async function getPage(domain, ms = 12000, path = "/") {
   try {
     const r = await fetch(`https://${clean(domain)}${path}`, { headers: { "User-Agent": UA }, redirect: "follow", signal: AbortSignal.timeout(ms) });
-    if (!r.ok) return null;
+    if (THROTTLE.has(r.status)) return { html: null, status: r.status, reason: "throttled" };
+    if (r.status === 402) return { html: null, status: 402, reason: "frozen" }; // Shopify: store frozen for an unpaid bill
+    if (!r.ok) return { html: null, status: r.status, reason: "http" };
     const ct = r.headers.get("content-type") || "";
-    if (!/html/i.test(ct)) return null;
-    return (await r.text()).slice(0, 3_000_000); // cap pathological pages (a Wix viewer model runs to ~3 MB; its app list sits past 1.5 MB on some)
-  } catch { return null; }
+    if (!/html/i.test(ct)) return { html: null, status: r.status, reason: "not_html" };
+    return { html: (await r.text()).slice(0, 3_000_000), status: r.status, reason: "ok" }; // cap pathological pages (a Wix viewer model runs to ~3 MB; its app list sits past 1.5 MB on some)
+  } catch { return { html: null, status: null, reason: "net" }; }
 }
+const getHtml = async (domain, ms, path) => (await getPage(domain, ms, path)).html;
 
 /* ---- extractors (regex over raw HTML) ------------------------------------- */
 // WordPress/Woo theme + plugins live in asset paths. Works for any WP-based store.
@@ -165,12 +181,36 @@ async function main() {
     console.log(`Deep-enriching ${rows.length} store(s) at concurrency ${CONC}${DRY ? " [DRY]" : ""}…\n`);
 
     let idx = 0, checked = 0, ok = 0, unreachable = 0, subs = 0, gained = 0;
+    let throttled = 0, streak = 0, stopped = false;
+    const why = { frozen: 0, http: 0, not_html: 0, net: 0 };
     async function worker() {
-      while (idx < rows.length) {
+      while (idx < rows.length && !stopped) {
         const r = rows[idx++];
         checked++;
-        const h = await getHtml(r.domain);
-        if (!h) { unreachable++; if (!DRY) await sql`UPDATE imported_stores SET deep_enriched_at = now() WHERE domain = ${clean(r.domain)}`.catch(() => {}); continue; }
+        const p = await getPage(r.domain);
+        if (p.reason === "throttled") {
+          throttled++;
+          // Left UNSTAMPED on purpose: the store was never asked, so it stays in the queue.
+          if (++streak >= MAX_THROTTLE_STREAK && !stopped) {
+            stopped = true;
+            console.log(`!! ${streak} throttled in a row (last HTTP ${p.status}) — stopping; the IP's budget is spent for now.`);
+          }
+          continue;
+        }
+        streak = 0;
+        const h = p.html;
+        if (!h) {
+          unreachable++; why[p.reason]++;
+          if (!DRY) {
+            await sql`UPDATE imported_stores SET deep_enriched_at = now() WHERE domain = ${clean(r.domain)}`.catch(() => {});
+            // A 402 is Shopify saying the store is frozen. Bank it where verify-liveness's FROZEN-FIRST
+            // queue looks (storefront_http, as contact-enrich does) so the lane re-checks it and
+            // churns it if it is still frozen — this lane never writes live_status itself.
+            if (p.reason === "frozen") await sql`UPDATE imported_stores SET storefront_http = 402, storefront_checked_at = now()
+              WHERE domain = ${clean(r.domain)}`.catch(() => {});
+          }
+          continue;
+        }
         ok++;
         // Platform add-ons (Wix apps, Magento modules, OpenCart extensions) from the same page, plus
         // Odoo's /website/info app list: one extra GET, only on pages that are Odoo.
@@ -199,11 +239,14 @@ async function main() {
             deep_enriched_at = now()
           WHERE domain = ${clean(r.domain)}`.catch(() => {});
         }
-        if (checked % 25 === 0 || checked === rows.length) console.log(`— ${checked}/${rows.length}  (${ok} scanned, ${unreachable} unreachable, ${subs} subscription)`);
+        if (checked % 25 === 0 || checked === rows.length) console.log(`— ${checked}/${rows.length}  (${ok} scanned, ${unreachable} unreachable, ${throttled} throttled, ${subs} subscription)`);
       }
     }
     await Promise.all(Array.from({ length: CONC }, worker));
-    console.log(`\nDone${DRY ? " [DRY — no writes]" : ""}. ${checked} checked · ${ok} scanned · ${unreachable} unreachable · ${gained} gained add-ons · ${subs} with a subscription signal.`);
+    const pct = checked ? ((100 * throttled) / checked).toFixed(1) : "0.0";
+    console.log(`\nDone${DRY ? " [DRY — no writes]" : ""}. ${checked} checked · ${ok} scanned · ${unreachable} unreachable · ${throttled} throttled (${pct}%) · ${gained} gained add-ons · ${subs} with a subscription signal.`);
+    console.log(`  unreachable by cause: ${why.frozen} frozen (402) · ${why.http} other HTTP error · ${why.not_html} not HTML · ${why.net} network/DNS/timeout`);
+    if (throttled && throttled / checked > 0.1) console.log(`  !! throttled above 10% — this IP is near its ceiling; do not raise --limit.`);
   } finally { await sql.end(); }
 }
 main().catch((e) => { console.error("failed:", e.message); process.exit(1); });
