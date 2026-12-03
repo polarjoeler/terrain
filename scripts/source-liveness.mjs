@@ -15,7 +15,7 @@
  *  OFF Shopify's /24, which is a small minority.
  */
 import postgres from "postgres";
-import { promises as dns } from "dns";
+import { resolveStore, onShopify } from "./lib/dns-state.mjs";
 const arg=(k,d)=>{const i=process.argv.indexOf(k);return i>=0&&process.argv[i+1]?process.argv[i+1]:d;};
 const SRC=arg("--source","storecensus"), CTY=(arg("--country","")||"").toUpperCase();
 const MAX_AGE=parseInt(arg("--max-age","30"),10);      // days; re-check anything older (0 = recheck all)
@@ -34,12 +34,12 @@ async function stillShopifyByHtml(d){
   return false;
 }
 async function state(d){
-  for(const h of [d,`www.${d}`]){try{if((await dns.resolve4(h)).some(i=>i.startsWith("23.227.38.")))return"active";}catch{}}
-  for(const h of [d,`www.${d}`]){try{if((await dns.resolve4(h)).length){
-    // resolves off the /24 — confirm it's a real migration, not Cloudflare-fronted Shopify
-    return (await stillShopifyByHtml(d)) ? "active" : "migrated";
-  }}catch{}}
-  return"dead";}
+  const {ips,failed}=await resolveStore(d);
+  if(!ips.length) return failed?"unknown":"dead";      // unknown = our lookup failed; never written
+  if(onShopify(ips)) return "active";
+  // resolves off the /24 — confirm it's a real migration, not Cloudflare-fronted Shopify
+  return (await stillShopifyByHtml(d)) ? "active" : "migrated";
+}
 async function mapLimit(items,n,fn){let i=0;await Promise.all(Array.from({length:Math.min(n,items.length)},async()=>{while(i<items.length)await fn(items[i++]);}));}
 const sql=postgres(process.env.DATABASE_URL,{prepare:false,max:4,idle_timeout:20});
 try{
@@ -55,16 +55,16 @@ try{
     if(!rows.length) break;
     last=rows[rows.length-1].domain;
     // resolve wide, then write in three grouped statements instead of one per row
-    const by={active:[],migrated:[],dead:[]};
+    const by={active:[],migrated:[],dead:[],unknown:[]};
     await mapLimit(rows,CONC,async(r)=>{ by[await state(r.d)].push(r.domain); });
     for(const [st,doms] of Object.entries(by)){
-      if(!doms.length) continue;
+      if(!doms.length||st==="unknown") continue;
       for(let i=0;i<doms.length;i+=5000)
         await sql`UPDATE imported_stores SET live_status=${st}, live_checked_at=now()
           WHERE domain = ANY(${doms.slice(i,i+5000)})`.catch(()=>{});
     }
     a+=by.active.length; m+=by.migrated.length; x+=by.dead.length; total+=rows.length;
-    console.log(`  ${total.toLocaleString()} checked — active ${a.toLocaleString()} · migrated ${m.toLocaleString()} · dead ${x.toLocaleString()}`);
+    console.log(`  ${total.toLocaleString()} checked — active ${a.toLocaleString()} · migrated ${m.toLocaleString()} · dead ${x.toLocaleString()}${by.unknown.length?` · lookup failed ${by.unknown.length.toLocaleString()} (left as they were)`:""}`);
     if(LIMIT && total>=LIMIT) break;
   }
   const t=total||1;
