@@ -173,6 +173,14 @@ function compact(n: number): string {
   return String(Math.round(n));
 }
 
+/** An amount ALREADY in the store's local currency (raw `estimated_monthly_sales`), labelled as such:
+ *  R30m, KSh1.2m, ₦4m, "EGP 900k". Never put a "$" on that column: for a rand figure it reads ~18x
+ *  too high (the Overview showed Yuppiechef's R30m as $30m). Currency falls back as in toUsd(). */
+export function localMoney(n: number, currency: string | null | undefined, country: string | null): string {
+  const ccy = (currency || CCY_BY_COUNTRY[(country ?? "").toUpperCase()] || "USD").toUpperCase();
+  return `${CCY_SYMBOL[ccy] ?? `${ccy} `}${compact(n)}`;
+}
+
 /** The band as a human range in the STORE'S local currency, with the USD range beside it — e.g. a
  *  $1K–5K store in ZA → { local: "R19k–R93k", usd: "$1k–5k" }. We band in USD (one scale across
  *  markets) but merchants think in rands/naira/shillings, so the row shows local first, USD second. */
