@@ -181,6 +181,13 @@ export function localMoney(n: number, currency: string | null | undefined, count
   return `${CCY_SYMBOL[ccy] ?? `${ccy} `}${compact(n)}`;
 }
 
+/** A USD figure (revExpr) shown in the store's home currency: 704046 for a ZA store → "R13m". The
+ *  COUNTRY picks the currency, as in bandDisplay(), so a figure reads the same here and in the leads list. */
+export function usdAsLocal(usd: number, country: string | null): string {
+  const ccy = CCY_BY_COUNTRY[(country ?? "").toUpperCase()] ?? "USD";
+  return localMoney(usd / (FX[ccy] ?? 1), ccy, country);
+}
+
 /** The band as a human range in the STORE'S local currency, with the USD range beside it — e.g. a
  *  $1K–5K store in ZA → { local: "R19k–R93k", usd: "$1k–5k" }. We band in USD (one scale across
  *  markets) but merchants think in rands/naira/shillings, so the row shows local first, USD second. */

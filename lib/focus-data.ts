@@ -12,6 +12,7 @@ import { db as sharedDb } from "./db";
 import { cachedAgg } from "./agg-cache";
 import { FOCUS_MARKETS } from "./markets";
 import { PLATFORMS } from "./platforms";
+import { revExpr, usdExpr } from "./fx";
 import type { Focus } from "./focus";
 import type { SizeBand } from "./onboarding";
 
@@ -20,8 +21,7 @@ function db() { return sharedDb(); }
 export type FocusStore = {
   domain: string; name: string | null; country: string | null; platform: string | null;
   category: string | null; productCount: number | null;
-  estMonthlySales: number | null;   // in the store's LOCAL currency — show it with localMoney(), never "$"
-  currency: string | null;
+  estMonthlyUsd: number | null;   // revExpr(), the leads list's figure — show it with usdAsLocal()
 };
 // Each count comes in two parts: CONFIRMED (size known and in a chosen band) and UNKNOWN (fits every
 // other choice but has no size data). Kept apart on purpose — new stores almost never carry a
@@ -43,12 +43,15 @@ const REV: Partial<Record<SizeBand, [number, number]>> = {
 /** Stable cache key for the parts of the focus this snapshot depends on. */
 function keyOf(f: Focus): string {
   const s = (xs: string[]) => [...xs].map((x) => x.toLowerCase()).sort().join(",");
-  return `focus:v3:${s(f.platforms)}|${s(f.countries)}|${s(f.categories)}|${s(f.excludeCategories)}|${s(f.sizeBands)}|${f.unknownSizeOk ? 1 : 0}`;
+  return `focus:v4:${s(f.platforms)}|${s(f.countries)}|${s(f.categories)}|${s(f.excludeCategories)}|${s(f.sizeBands)}|${f.unknownSizeOk ? 1 : 0}`;
 }
 
 export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
   return cachedAgg(keyOf(f), 60 * 60 * 1000, async () => {
     const sql = db();
+    // The one revenue figure (lib/fx): what the leads list shows, sorts and bands by, in USD — the unit
+    // the size bands are in. The raw column is local currency and read R100k as $100k.
+    const rev = sql.unsafe(revExpr());
     const countries = f.countries.length ? f.countries : [...FOCUS_MARKETS];
     // A platform id covers several raw values ("magento" is Adobe Commerce); NULL counts as Shopify.
     const platformValues = [...new Set(f.platforms.flatMap((id) => (PLATFORMS.find((p) => p.id === id)?.dbValues ?? [id]).map((v) => v.toLowerCase())))];
@@ -58,6 +61,7 @@ export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
     const base = sql`
       published AND country = ANY(${countries})
       AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
+      AND activity_tier IS DISTINCT FROM 'not_a_store'   -- the leads list hides these too (lib/browse)
       ${platformValues.length ? sql`AND lower(coalesce(platform, 'shopify')) = ANY(${platformValues})` : sql``}
       ${cats.length ? sql`AND lower(category) = ANY(${cats})` : sql``}
       ${excl.length ? sql`AND (category IS NULL OR NOT (lower(category) = ANY(${excl})))` : sql``}`;
@@ -70,14 +74,14 @@ export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
       ? f.sizeBands.map((b) =>
           b === "cat_large" ? sql`product_count >= 100`
           : b === "cat_small" ? sql`product_count < 100`
-          : sql`estimated_monthly_sales >= ${REV[b]![0]} AND estimated_monthly_sales < ${REV[b]![1]}`)
+          : sql`${rev} >= ${REV[b]![0]} AND ${rev} < ${REV[b]![1]}`)
         .reduce((acc, c) => sql`${acc} OR (${c})`, sql`false`)
       : sql`true`;
     const inBand = sql`COALESCE((${bandTest}), false)`;
     const usesRev = f.sizeBands.some((b) => b.startsWith("rev_"));
     const usesCat = f.sizeBands.some((b) => b.startsWith("cat_"));
     const unknown = f.sizeBands.length && f.unknownSizeOk
-      ? sql`(${usesRev ? sql`estimated_monthly_sales IS NULL` : sql`false`} OR ${usesCat ? sql`product_count IS NULL` : sql`false`})`
+      ? sql`(${usesRev ? sql`${rev} IS NULL` : sql`false`} OR ${usesCat ? sql`product_count IS NULL` : sql`false`})`
       : sql`false`;
     const launchKey = sql`COALESCE(first_product_at::date, CASE WHEN launched_source IS DISTINCT FROM 'cert' THEN launched_at::date END)`;
 
@@ -96,17 +100,17 @@ export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
           count(*) FILTER (WHERE unsized AND launched > current_date - 7)::int l7_u
         FROM s`;
     });
-    const top = await sql<{ domain: string; name: string | null; country: string | null; platform: string | null; category: string | null; estimated_monthly_sales: string | null; currency: string | null; product_count: number | null }[]>`
-      SELECT domain, name, upper(country) country, platform, category, estimated_monthly_sales, currency, product_count
+    const top = await sql<{ domain: string; name: string | null; country: string | null; platform: string | null; category: string | null; est_usd: string | null; product_count: number | null }[]>`
+      SELECT domain, name, upper(country) country, platform, category, ${rev} AS est_usd, product_count
       FROM imported_stores WHERE ${base} AND (${inBand})
-      ORDER BY estimated_monthly_sales DESC NULLS LAST, product_count DESC NULLS LAST LIMIT 5`.catch(() => []);
+      ORDER BY ${rev} DESC NULLS LAST, ${sql.unsafe(usdExpr("estimated_monthly_sales"))} DESC NULLS LAST, domain LIMIT 5`.catch(() => []);
 
     return {
       live: c?.live ?? 0, liveUnknown: c?.live_u ?? 0,
       launched30: c?.l30 ?? 0, launched30Unknown: c?.l30_u ?? 0, launched7: c?.l7 ?? 0, launched7Unknown: c?.l7_u ?? 0,
       top: top.map((r) => ({
         domain: r.domain, name: r.name, country: r.country, platform: r.platform, category: r.category,
-        estMonthlySales: r.estimated_monthly_sales != null ? Number(r.estimated_monthly_sales) : null, currency: r.currency, productCount: r.product_count,
+        estMonthlyUsd: r.est_usd != null ? Number(r.est_usd) : null, productCount: r.product_count,
       })),
     };
   }).catch(() => EMPTY);
