@@ -19,7 +19,7 @@ node --env-file=.env.local scripts/confirm-other-cms.mjs --limit 8000 --concurre
 # Bespoke/headless builds (platform=custom) in the visible markets: stricter bar — own-host page, cart
 # action, prices in the market's currency, not betting/news/fintech/… (see confirm-custom.mjs).
 node --env-file=.env.local scripts/confirm-custom.mjs --limit 1500 --concurrency 4 || echo "!! confirm-custom failed"
-# Banked WooCommerce in ZA/KE/NG: publish only on a buyable, priced, market-currency catalogue that
+# Banked, unlabelled and wrongly hidden shops in ZA/KE/NG (pools: see confirm-woo-catalogue.mjs): publish only on a buyable, priced, market-currency catalogue that
 # isn't a theme demo or behind a coming-soon page. Never re-publishes a person's unpublish; every
 # publish writes a store_edits row (see confirm-woo-catalogue.mjs).
 node --env-file=.env.local scripts/confirm-woo-catalogue.mjs --limit 1500 --concurrency 6 || echo "!! confirm-woo-catalogue failed"
