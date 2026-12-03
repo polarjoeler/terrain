@@ -64,8 +64,9 @@ export const hasTargeting = (f: Focus): boolean =>
 /** The store fields focus matching looks at — satisfied by both Lead and the Overview launch rows. */
 export type Matchable = {
   platform?: string | null; country?: string | null; category?: string | null;
-  /** USD, from revExpr() — NOT the raw local-currency `estimated_monthly_sales`. The size bands are in
-   *  dollars; testing rand against them passed 281 ZA stores as "$100k+/mo" where 17 were (2026-12-03). */
+  /** USD, from revExpr() — NOT raw `estimated_monthly_sales`, whose unit is mixed: vendor imports are in
+   *  dollars (medians are ~180-500 whether the store's currency is NGN, KES, EGP or ZAR), hand-set
+   *  figures are in the store's own currency. The size bands are in dollars. */
   estMonthlyUsd?: number | null; productCount?: number | null;
 };
 

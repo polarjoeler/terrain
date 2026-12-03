@@ -49,7 +49,7 @@ export type AlertEvent = {
   name: string | null;
   country: string | null;
   category: string | null;
-  estMonthlySales: number | null;   // raw, local currency, as logged
+  estMonthlySales: number | null;   // raw, as logged; unit is mixed (see lib/focus)
   estMonthlyUsd: number | null;     // revExpr() from the store row — what the focus size bands test
   /** The platform it was on while we tracked it — the one a customer's focus is about. */
   leftPlatform: string | null;

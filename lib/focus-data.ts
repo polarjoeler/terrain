@@ -50,7 +50,7 @@ export async function focusSnapshot(f: Focus): Promise<FocusSnapshot> {
   return cachedAgg(keyOf(f), 60 * 60 * 1000, async () => {
     const sql = db();
     // The one revenue figure (lib/fx): what the leads list shows, sorts and bands by, in USD — the unit
-    // the size bands are in. The raw column is local currency and read R100k as $100k.
+    // the size bands are in. The raw column mixes dollars (vendor imports) and local currency (hand-set).
     const rev = sql.unsafe(revExpr());
     const countries = f.countries.length ? f.countries : [...FOCUS_MARKETS];
     // A platform id covers several raw values ("magento" is Adobe Commerce); NULL counts as Shopify.

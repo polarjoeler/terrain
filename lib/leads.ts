@@ -24,7 +24,7 @@ export type Lead = {
   finalUrl?: string | null;
   /** Rich fields (present on imported base stores; null on discovery-feed rows). */
   category?: string | null;
-  estMonthlySales?: number | null;   // raw, in the store's LOCAL currency
+  estMonthlySales?: number | null;   // raw; unit is mixed (see lib/focus Matchable)
   estMonthlyUsd?: number | null;     // revExpr(), USD — what focus size bands test
   productsSold?: number | null;
   city?: string | null;
