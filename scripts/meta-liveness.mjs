@@ -35,6 +35,12 @@
  *     'dead' at 2. A 404 from a host OFF Shopify is recorded as http_404_off_shopify and NOT counted:
  *     it is a site that left Shopify (or was mislabelled), not a closed shop. The second look comes from the confirm tier
  *     a day later, and the counter is shared, so verify-liveness's or focus-liveness's miss counts.
+ *   · silent over https, DNS still on Shopify, and plain http says there is no shop on the name
+ *     (scripts/lib/shop-connected.mjs) → not_connected. Dead on the second such look, CONFIRM_CLOSED
+ *     apart, and only this lane's own two looks count: the shared counter is not used for the first,
+ *     because another lane's miss the same day would make it one look. Days apart because a shop that is
+ *     being moved, or a domain just added, looks the same for a while. open_at_twin = the www/bare
+ *     spelling answers, so the shop is open: recorded, not counted.
  *   · reachable but not Shopify (html_at_meta, dns_off_shopify), 403, silence still on Shopify DNS
  *     → recorded, NOT churned. A move is verify-liveness's call (MIGRATE_AFTER), not this lane's.
  *   · 429 → not an answer. Stays queued; a streak or a sustained 20% rate ends the run.
@@ -45,15 +51,20 @@
  *   2. retry   — silent last time, more than RETRY_AFTER ago
  *   3. never checked by this lane
  *   4. stale   — oldest meta_live_checked_at past CYCLE
+ *   5. closed  — already 'dead', not asked for REOPEN_AFTER: up to a tenth of every run. An owner who pays
+ *                the bill or reconnects the domain comes back as 'active' here. focus-liveness used to do
+ *                this by DNS, which "reopened" every closed shop still pointing at Shopify. A dead name
+ *                that now forwards to a different site stays dead.
  *
  * Undo: UPDATE imported_stores SET meta_live_checked_at=NULL, meta_live_result=NULL; and the deaths
  * are the rows WHERE live_status='dead' AND meta_live_result IN ('frozen_402','http_423','http_404',
- * 'http_410','dns_gone') plus their churn_log rows.
+ * 'http_410','dns_gone','not_connected') plus their churn_log rows.
  */
 import postgres from "postgres";
 import { Resolver } from "node:dns/promises";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { logChurn } from "./lib/churn.mjs";
+import { shopConnection } from "./lib/shop-connected.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const LIMIT = parseInt(arg("--limit", "1000"), 10);
@@ -61,6 +72,9 @@ const CONC = parseInt(arg("--concurrency", "12"), 10);
 const CYCLE = arg("--cycle", "14 days");
 const RETRY_AFTER = "3 days";
 const CONFIRM_AFTER = "1 day";
+const CONFIRM_CLOSED = "3 days";
+const REOPEN_AFTER = "30 days";
+const REOPEN_SHARE = 0.1;
 const DRY = process.argv.includes("--dry-run");
 const DIRECT = process.argv.includes("--direct");
 const MIGRATE = process.argv.includes("--migrate");
@@ -72,6 +86,7 @@ const MAX_429_RATE = 0.2;
 const DEAD_AFTER = 2;                                          // = verify-liveness.mjs DEAD_AFTER
 const DEAD_NOW = new Set(["frozen_402", "http_423"]);
 const GONE = new Set(["http_404", "http_410", "dns_gone"]);
+const CLOSED = "not_connected";
 const RETRY = ["unreachable"];
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 // = VISIBLE_MARKETS in lib/markets.ts. Customer-visible only: this lane exists to keep the sold base honest.
@@ -143,7 +158,7 @@ async function metaOnce(host) {
   if (!r.contentType.toLowerCase().includes("json")) return { miss: "html_at_meta" };
   try {
     const d = JSON.parse(r.text);
-    return d && typeof d === "object" && d.id ? { shop: d } : { miss: "json_no_id" };
+    return d && typeof d === "object" && d.id ? { shop: d, host: new URL(r.url).hostname } : { miss: "json_no_id" };
   } catch { return { miss: "bad_json" }; }
 }
 
@@ -156,6 +171,10 @@ async function getMeta(domain) {
   const apex = await metaOnce(domain.slice(4));
   return apex.shop || apex.headless ? apex : r;
 }
+
+// Plain http, for shopConnection. redirects: 0 — a redirect IS the answer, there is nothing to follow.
+const plainGet = (url) => fetchText(url, { proxy: pickProxy(PROXIES), timeoutMs: 10_000, maxBytes: 4_000, ua: UA, redirects: 0 });
+const bare = (h) => h.toLowerCase().replace(/^www\./, "");
 
 async function status() {
   if (!(await haveColumns())) { console.log("meta-liveness: columns not migrated yet (run --migrate)"); return; }
@@ -173,25 +192,31 @@ async function status() {
 }
 
 async function queue(migrated) {
-  const base = sql`s.published AND s.platform = 'Shopify' AND s.country = ANY(${MARKETS})
-    AND s.live_status IS DISTINCT FROM 'dead' AND s.live_status IS DISTINCT FROM 'migrated'`;
-  const pick = (where, n) => n <= 0 ? [] : sql`SELECT s.domain FROM imported_stores s
+  const sold = sql`s.published AND s.platform = 'Shopify' AND s.country = ANY(${MARKETS})`;
+  const base = sql`${sold} AND s.live_status IS DISTINCT FROM 'dead' AND s.live_status IS DISTINCT FROM 'migrated'`;
+  const pick = (where, n) => n <= 0 ? [] : sql`SELECT s.domain, ${migrated ? sql`s.meta_live_result` : sql`NULL`} AS prev FROM imported_stores s
     LEFT JOIN store_priority p ON p.domain = s.domain
     WHERE ${base} AND ${where}
     ORDER BY p.account_score DESC NULLS LAST, s.domain LIMIT ${n}`;
   // Before --migrate the lane's columns don't exist: every row is "never checked" (dry-run only).
-  if (!migrated) return { confirm: [], retry: [], never: await pick(sql`true`, LIMIT), stale: [] };
-  const confirm = await pick(sql`s.meta_live_result = ANY(${[...GONE]}) AND s.live_miss >= 1
-    AND s.meta_live_checked_at < now() - ${CONFIRM_AFTER}::interval`, LIMIT);
+  if (!migrated) return { confirm: [], retry: [], never: await pick(sql`true`, LIMIT), stale: [], closed: [] };
+  const closed = await sql`SELECT s.domain, s.meta_live_result AS prev, true AS dead FROM imported_stores s
+    WHERE ${sold} AND s.live_status = 'dead' AND s.activity_tier IS DISTINCT FROM 'not_a_store'
+      AND (s.meta_live_checked_at IS NULL OR s.meta_live_checked_at < now() - ${REOPEN_AFTER}::interval)
+    ORDER BY s.meta_live_checked_at NULLS FIRST LIMIT ${Math.floor(LIMIT * REOPEN_SHARE)}`;
+  const LEFT = LIMIT - closed.length;
+  const confirm = await pick(sql`((s.meta_live_result = ANY(${[...GONE]}) AND s.live_miss >= 1
+      AND s.meta_live_checked_at < now() - ${CONFIRM_AFTER}::interval)
+    OR (s.meta_live_result = ${CLOSED} AND s.meta_live_checked_at < now() - ${CONFIRM_CLOSED}::interval))`, LEFT);
   const retry = await pick(sql`s.meta_live_result = ANY(${RETRY})
-    AND s.meta_live_checked_at < now() - ${RETRY_AFTER}::interval`, LIMIT - confirm.length);
-  const never = await pick(sql`s.meta_live_checked_at IS NULL`, LIMIT - confirm.length - retry.length);
-  const room = LIMIT - confirm.length - retry.length - never.length;
-  const stale = room <= 0 ? [] : await sql`SELECT s.domain FROM imported_stores s WHERE ${base}
+    AND s.meta_live_checked_at < now() - ${RETRY_AFTER}::interval`, LEFT - confirm.length);
+  const never = await pick(sql`s.meta_live_checked_at IS NULL`, LEFT - confirm.length - retry.length);
+  const room = LEFT - confirm.length - retry.length - never.length;
+  const stale = room <= 0 ? [] : await sql`SELECT s.domain, s.meta_live_result AS prev FROM imported_stores s WHERE ${base}
     AND s.meta_live_checked_at < now() - ${CYCLE}::interval
-    AND NOT (s.meta_live_result = ANY(${[...GONE, ...RETRY]}))
+    AND NOT (s.meta_live_result = ANY(${[...GONE, ...RETRY, CLOSED]}))
     ORDER BY s.meta_live_checked_at LIMIT ${room}`;
-  return { confirm, retry, never, stale };
+  return { confirm, retry, never, stale, closed };
 }
 
 async function main() {
@@ -205,12 +230,12 @@ async function main() {
   if (!migrated && !DRY) { console.error("meta-liveness: run --migrate first (columns missing)"); process.exitCode = 2; return; }
 
   const q = await queue(migrated);
-  const rows = [...q.confirm, ...q.retry, ...q.never, ...q.stale].map((r) => r.domain);
+  const rows = [...q.confirm, ...q.retry, ...q.never, ...q.stale, ...q.closed];
   console.log(`queue: ${rows.length} (confirm ${q.confirm.length}, retry ${q.retry.length}, never ${q.never.length}, `
-    + `stale ${q.stale.length}), concurrency ${CONC}, ${PROXIES.length ? `${PROXIES.length} proxies` : "DIRECT"}`
+    + `stale ${q.stale.length}, closed ${q.closed.length}), concurrency ${CONC}, ${PROXIES.length ? `${PROXIES.length} proxies` : "DIRECT"}`
     + `${DRY ? " [DRY RUN — fetches, writes nothing]" : ""}${migrated ? "" : " [columns not migrated]"}`);
 
-  let i = 0, done = 0, throttled = 0, streak = 0, stopped = false, dead = 0;
+  let i = 0, done = 0, throttled = 0, streak = 0, stopped = false, dead = 0, reopened = 0;
   const tally = {};
   let batch = [];
   const t0 = Date.now();
@@ -224,17 +249,18 @@ async function main() {
       FROM (SELECT * FROM unnest(${b.map((x) => x.domain)}::text[], ${b.map((x) => x.res)}::text[]) AS u(domain, res)) v
       WHERE t.domain = v.domain`;
     // 2. Answered → healthy. Identity columns fill only where blank.
-    const ok = b.filter((x) => x.res === "ok" || x.res === "ok_headless");
+    const ok = b.filter((x) => (x.res === "ok" || x.res === "ok_headless") && (!x.dead || x.reopen));
     if (ok.length) await sql`UPDATE imported_stores t SET
         live_miss = CASE WHEN t.live_miss > 0 THEN 0 ELSE t.live_miss END,
-        live_status = COALESCE(t.live_status, 'active'),
+        live_status = CASE WHEN v.reopen = 1 THEN 'active' ELSE COALESCE(t.live_status, 'active') END,
         shop_id = COALESCE(t.shop_id, v.shop_id),
         shop_country = COALESCE(t.shop_country, v.shop_country),
         shop_currency = COALESCE(t.shop_currency, v.currency),
         myshopify_domain = COALESCE(t.myshopify_domain, v.myshop)
       FROM (SELECT * FROM unnest(${ok.map((x) => x.domain)}::text[], ${ok.map((x) => x.shop_id)}::bigint[],
-        ${ok.map((x) => x.shop_country)}::text[], ${ok.map((x) => x.currency)}::text[], ${ok.map((x) => x.myshop)}::text[])
-        AS u(domain, shop_id, shop_country, currency, myshop)) v
+        ${ok.map((x) => x.shop_country)}::text[], ${ok.map((x) => x.currency)}::text[], ${ok.map((x) => x.myshop)}::text[],
+        ${ok.map((x) => (x.reopen ? 1 : 0))}::int[])
+        AS u(domain, shop_id, shop_country, currency, myshop, reopen)) v
       WHERE t.domain = v.domain`;
     // 3. Deaths, by the shared rules.
     const flipped = [];
@@ -253,13 +279,22 @@ async function main() {
         RETURNING domain, live_status`;
       flipped.push(...r.filter((x) => x.live_status === "dead").map((x) => x.domain));
     }
+    // Closed, seen twice by THIS lane at least CONFIRM_CLOSED apart (the queue keeps them that far apart).
+    const closed = b.filter((x) => x.res === CLOSED && x.prev === CLOSED).map((x) => x.domain);
+    if (closed.length) {
+      const r = await sql`UPDATE imported_stores SET live_status = 'dead', live_miss = GREATEST(COALESCE(live_miss, 0) + 1, ${DEAD_AFTER})
+        WHERE domain = ANY(${closed}) AND live_status IS DISTINCT FROM 'dead' AND live_status IS DISTINCT FROM 'migrated'
+        RETURNING domain`;
+      flipped.push(...r.map((x) => x.domain));
+    }
     await logChurn(sql, flipped, "dead");
+    reopened += b.filter((x) => x.reopen).length;
     dead += flipped.length;
   }
 
   async function worker() {
     while (!stopped && i < rows.length) {
-      const domain = rows[i++];
+      const { domain, prev, dead: wasDead = false } = rows[i++];
       const r = await getMeta(domain);
       done++;
       if (r.throttled) {
@@ -274,7 +309,8 @@ async function main() {
       else if (r.headless) res = "ok_headless";
       else if (r.transient) {
         const dns = await dnsClass(domain);
-        res = dns === "gone" ? "dns_gone" : dns === "off_shopify" ? "dns_off_shopify" : "unreachable";
+        res = dns === "gone" ? "dns_gone" : dns === "off_shopify" ? "dns_off_shopify"
+          : (dns === "shopify" && await shopConnection(domain, plainGet)) || "unreachable";
       } else if (GONE.has(r.miss)) {
         // A 404 only means "closed" when SHOPIFY says it. Dry-run 2026-11-24, top 300 visible ZA/
         // Africa accounts: 21 x 404 at /meta.json, and most resolved OFF Shopify's /24 (AWS, Cloudflare,
@@ -283,9 +319,11 @@ async function main() {
         res = (await dnsClass(domain)) === "shopify" ? r.miss : `${r.miss}_off_shopify`;
       } else res = r.miss;
       tally[res] = (tally[res] ?? 0) + 1;
-      if (SHOW && res !== "ok") console.log(`    ${res}\t${domain}`);
+      // A closed shop's name often ends up forwarding to another shop. That other shop answering is not this one reopening.
+      const reopen = wasDead && (res === "ok_headless" || (res === "ok" && bare(r.host) === bare(domain)));
+      if (SHOW && (res !== "ok" || wasDead)) console.log(`    ${res}${wasDead ? (reopen ? " REOPENED" : " (was dead)") : ""}\t${domain}`);
       const m = r.shop || {};
-      batch.push({ domain, res, shop_id: Number(m.id) || null, shop_country: m.country || null,
+      batch.push({ domain, res, prev, dead: wasDead, reopen, shop_id: Number(m.id) || null, shop_country: m.country || null,
         currency: m.currency || null, myshop: m.myshopify_domain || null });
       if (batch.length >= FLUSH) await flush();
       if (done % 250 === 0) {
@@ -298,7 +336,7 @@ async function main() {
   await flush();
   const secs = (Date.now() - t0) / 1000;
   console.log(`done in ${Math.round(secs)}s (${(done / Math.max(secs, 1)).toFixed(1)}/s). answered ok ${tally.ok ?? 0}/${done}, `
-    + `throttled ${throttled}, marked dead ${DRY ? "(dry run: 0)" : dead}.`);
+    + `throttled ${throttled}, marked dead ${DRY ? "(dry run: 0)" : dead}, reopened ${DRY ? "(dry run: 0)" : reopened}.`);
   console.log("results:", Object.entries(tally).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}:${n}`).join(" ") || "none");
 }
 
