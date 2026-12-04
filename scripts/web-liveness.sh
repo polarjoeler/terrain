@@ -1,6 +1,7 @@
 #!/bin/bash
 # Opens the homepage of visible non-Shopify leads (scripts/web-liveness.mjs). Rex, every 6h, 1,200 a run:
-# ~59k leads, so a full pass takes about 12 days. Each lead is its own host, so no Shopify budget is spent.
+# ~59k leads, so a full pass takes about 12 days (longer for YouCan: one server holds ~5,000 of them and gets at most
+# 40 visits a run). No Shopify budget is spent.
 #
 # Its own job because it was first put inside liveness.sh, whose launchd job was not loaded anywhere: merged
 # 2026-12-03, never ran. The heartbeat below is what health-check watches.
