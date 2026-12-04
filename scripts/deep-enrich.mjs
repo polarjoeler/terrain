@@ -20,11 +20,13 @@
  *
  * Non-destructive: theme fills only when empty; plugins/technologies/subscription_tools UNION with
  * existing (never drop a StoreLeads/probe value). Banks homepage_text + stamps deep_enriched_at on every
- * answer; a THROTTLED fetch (429/430) stamps nothing, so the store stays queued for the next run.
+ * answer; a THROTTLED fetch (429/430) stamps nothing, so the store stays queued. This machine leaves it
+ * alone for 20 hours first (lib/throttle-wait.mjs), so the same few stores can't hold the head of the queue.
  */
 import postgres from "postgres";
 import { looksOdoo, odooInfoApps, ODOO_INFO_PATH } from "./lib/platform-addons.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
+import { readWaiting, saveWaiting } from "./lib/throttle-wait.mjs";
 
 const DRY = process.argv.includes("--dry");
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
@@ -60,8 +62,9 @@ const clean = (d) => (d || "").trim().toLowerCase().replace(/^https?:\/\//, "").
 const THROTTLE = new Set([429, 430]);
 // Stop the run after this many throttles in a row: the IP's budget is spent, and every further
 // request only extends the clamp (memory: shopify-crawl-rate-ceiling). Nothing is lost — throttled
-// rows are left unstamped and the next run picks them up.
+// rows are left unstamped and picked up again after their wait.
 const MAX_THROTTLE_STREAK = Number(arg("--max-throttle-streak", 10));
+const WAIT_FILE = new URL("../.data/deep-enrich-throttled.json", import.meta.url).pathname;
 
 // → { html, status, reason }  reason ∈ ok | throttled | frozen | http | not_html | net
 async function getPage(domain, ms = 12000, path = "/") {
@@ -107,10 +110,12 @@ async function main() {
     const platFilter = platArg
       ? sql`AND LOWER(platform) = ${platArg}`
       : sql`AND platform IS NOT NULL AND LOWER(platform) <> 'shopify'`;
+    const waiting = Object.keys(readWaiting(WAIT_FILE));
     const whereCond = sql`published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
       ${platFilter}
       AND UPPER(country) = ANY(${countries})
-      AND (deep_enriched_at IS NULL OR deep_enriched_at < now() - (${REPROBE_DAYS} || ' days')::interval)`;
+      AND (deep_enriched_at IS NULL OR deep_enriched_at < now() - (${REPROBE_DAYS} || ' days')::interval)
+      ${waiting.length ? sql`AND domain <> ALL(${waiting})` : sql``}`;
     // Prioritise FRESH discoveries (discovered_at DESC) — value-ordering buried brand-new no-revenue
     // stores, so they stayed bare. For a single --platform the plain ORDER BY uses idx_imported_discovered
     // (index scan, no sort), fast on the busy DB. For the default multi-CMS run we round-robin ACROSS
@@ -141,10 +146,11 @@ async function main() {
           ORDER BY rn ASC, discovered_at DESC NULLS LAST
           LIMIT ${LIMIT}`;
     if (!rows.length) { console.log("Nothing to deep-enrich — all matching stores done within the window."); return; }
-    console.log(`Deep-enriching ${rows.length} store(s) at concurrency ${CONC}${DRY ? " [DRY]" : ""}…\n`);
+    console.log(`Deep-enriching ${rows.length} store(s) at concurrency ${CONC}${DRY ? " [DRY]" : ""}…${waiting.length && !DOMAINS.length ? ` (${waiting.length} throttled lately, left for later)` : ""}\n`);
 
     let idx = 0, checked = 0, ok = 0, unreachable = 0, subs = 0, gained = 0;
     let throttled = 0, streak = 0, stopped = false;
+    const throttledNow = [];
     const why = { frozen: 0, http: 0, not_html: 0, net: 0 };
     async function worker() {
       while (idx < rows.length && !stopped) {
@@ -152,7 +158,7 @@ async function main() {
         checked++;
         const p = await getPage(r.domain);
         if (p.reason === "throttled") {
-          throttled++;
+          throttled++; throttledNow.push(r.domain);
           // Left UNSTAMPED on purpose: the store was never asked, so it stays in the queue.
           if (++streak >= MAX_THROTTLE_STREAK && !stopped) {
             stopped = true;
@@ -200,6 +206,7 @@ async function main() {
       }
     }
     await Promise.all(Array.from({ length: CONC }, worker));
+    if (throttledNow.length && !DRY) try { saveWaiting(WAIT_FILE, throttledNow); } catch (e) { console.error(`!! could not save the throttled list: ${e.message}`); }
     const pct = checked ? ((100 * throttled) / checked).toFixed(1) : "0.0";
     console.log(`\nDone${DRY ? " [DRY — no writes]" : ""}. ${checked} checked · ${ok} scanned · ${unreachable} unreachable · ${throttled} throttled (${pct}%) · ${gained} gained add-ons · ${subs} with a subscription signal.`);
     console.log(`  unreachable by cause: ${why.frozen} frozen (402) · ${why.http} other HTTP error · ${why.not_html} not HTML · ${why.net} network/DNS/timeout`);
