@@ -35,7 +35,8 @@ const [hb] = await sql`SELECT max(last_run) FILTER (WHERE task = 'cert') cert,
   max(last_run) FILTER (WHERE task = 'focus-liveness') focus_live,
   max(last_run) FILTER (WHERE task = 'verify-liveness') verify_live,
   max(last_run) FILTER (WHERE task = 'web-liveness') web_live
-  FROM agent_heartbeat WHERE task IN ('cert', 'focus-liveness', 'verify-liveness', 'web-liveness')`
+  FROM agent_heartbeat WHERE task IN ('cert', 'focus-liveness', 'verify-liveness', 'web-liveness')
+    AND machine <> 'health-check'`   // this script saves its verdicts under the same task names; reading them back meant never stale
   .catch(() => [{ cert: null, focus_live: null, verify_live: null, web_live: null }]);
 const rule = (name, ageMin, limitMin) => add(name, ageMin != null && ageMin <= limitMin,
   ageMin == null ? "never" : `last write ${ageMin < 60 ? ageMin + "m" : Math.round(ageMin / 60) + "h"} ago (limit ${Math.round(limitMin / 60)}h)`);
