@@ -75,3 +75,47 @@ export function batchHealth(batch, failedBefore, maxSilent = 0.2) {
   if (fresh.length < 20) return "too_few";
   return fresh.filter((r) => r.got.error).length > maxSilent * fresh.length ? "outage" : "ok";
 }
+
+/* SHARED SERVERS. "Each store is its own host" is not true of hosted platforms: one YouCan address holds about 5,000
+ * of our leads, one Wix address about 2,000, two ShopStar addresses about 300. On 2026-12-04 the oldest leads in the
+ * queue were all ShopStar; opened 12 at a time, the server refused Rex's connection, and every shop on it looked gone. */
+export const PER_SERVER = 40;        // sites opened on one address per run
+export const SERVER_GAP_MS = 3000;   // pause between two sites on one address
+export const REFUSALS = 3;           // different silent shops in a row on one address before we leave it alone for this run
+
+/** Keep queue order, at most `cap` per server and `limit` in all, then deal them out so one server's sites are
+ *  spread over the whole run instead of sitting together. Rows carry `server` (null = its own). */
+export function spreadServers(rows, limit, cap = PER_SERVER) {
+  const n = new Map(), kept = [];
+  for (const r of rows) {
+    if (kept.length >= limit) break;
+    const turn = r.server ? (n.get(r.server) ?? 0) : 0;
+    if (turn >= cap) continue;
+    if (r.server) n.set(r.server, turn + 1);
+    kept.push({ ...r, turn });
+  }
+  return kept.sort((a, b) => a.turn - b.turn);   // stable: queue order survives inside each turn
+}
+
+/** Opens sites one at a time per server with a pause between, and stops asking a server that has gone silent
+ *  REFUSALS times in a row. Those answers come back as { refused: true }: they are about us, not the shop. */
+export function politeOpener(open, { gap = SERVER_GAP_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const servers = new Map();
+  const state = (k) => { if (!servers.has(k)) servers.set(k, { tail: Promise.resolve(), used: false, silent: new Set(), shut: false }); return servers.get(k); };
+  const visit = (r) => {
+    if (!r.server) return open(r.domain);
+    const s = state(r.server);
+    const mine = s.tail.then(async () => {
+      if (s.shut) return { refused: true };
+      if (s.used) await sleep(gap);
+      s.used = true;
+      const got = await open(r.domain);
+      if (got.error) s.silent.add(r.domain); else s.silent.clear();      // different shops: a second look at one is not a second refusal
+      if (s.silent.size >= REFUSALS) s.shut = true;
+      return got;
+    });
+    s.tail = mine.catch(() => {});
+    return mine;
+  };
+  return { visit, shut: (server) => !!server && state(server).shut, shutServers: () => [...servers].filter(([, s]) => s.shut).map(([k]) => k) };
+}

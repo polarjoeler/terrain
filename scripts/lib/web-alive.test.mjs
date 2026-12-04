@@ -1,7 +1,7 @@
 // node --test scripts/lib/web-alive.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { batchHealth, judgeHome, missesNeeded, mixBatches, RELOOKS } from "./web-alive.mjs";
+import { batchHealth, judgeHome, missesNeeded, mixBatches, politeOpener, RELOOKS, spreadServers } from "./web-alive.mjs";
 
 const shop = `<title>Shop</title><body>${"Fresh coffee beans roasted in Nairobi, add to cart. ".repeat(80)}</body>`;
 
@@ -53,4 +53,32 @@ test("repeat failures alone never look like our outage; ordinary sites going sil
   assert.equal(batchHealth(b(30, 2), failed), "ok");
   assert.equal(batchHealth(b(0, 40), failed), "outage");
   assert.equal(batchHealth(b(30, 0).slice(0, 40), failed), "too_few");
+});
+
+test("a platform at the front of the queue is capped, and its sites are dealt out over the run", () => {
+  const rows = [...Array(300)].map((_, i) => ({ domain: `s${i}`, server: "1.1.1.1" })).concat([...Array(500)].map((_, i) => ({ domain: `w${i}`, server: `9.9.${i}` })));
+  const out = spreadServers(rows, 400, 40);
+  assert.equal(out.length, 400);
+  assert.equal(out.filter((r) => r.server === "1.1.1.1").length, 40);
+  assert.equal(out.slice(0, 300).filter((r) => r.server === "1.1.1.1").length, 1);
+});
+test("one visit at a time per server, with a pause; other servers are not held up", async () => {
+  let now = 0, most = 0, pauses = 0;
+  const o = politeOpener(async () => { now++; most = Math.max(most, now); await new Promise((r) => setTimeout(r, 2)); now--; return { status: 200 }; }, { sleep: async () => { pauses++; } });
+  await Promise.all([...Array(6)].map((_, i) => o.visit({ domain: `a${i}`, server: "x" })));
+  assert.equal(most, 1); assert.equal(pauses, 5);
+  await Promise.all([...Array(6)].map((_, i) => o.visit({ domain: `b${i}`, server: `y${i}` })));
+  assert.ok(most > 1);
+});
+test("a server that goes silent three times in a row is left alone, and an answer resets the count", async () => {
+  let asked = 0; const script = [1, 1, 0, 1, 1, 1];            // 1 = silent
+  const o = politeOpener(async () => (script[asked++] ? { error: "ECONNREFUSED" } : { status: 200 }), { sleep: async () => {} });
+  const got = []; for (let i = 0; i < 10; i++) got.push(await o.visit({ domain: `s${i}`, server: "x" }));
+  assert.equal(asked, 6); assert.ok(o.shut("x")); assert.equal(got.filter((g) => g.refused).length, 4);
+  assert.equal(o.shut(null), false);
+});
+test("looking twice at one dead shop does not shut its server", async () => {
+  const o = politeOpener(async () => ({ error: "ENOTFOUND" }), { sleep: async () => {} });
+  for (let i = 0; i < 5; i++) await o.visit({ domain: "dead.co.za", server: "x" });
+  assert.equal(o.shut("x"), false);
 });

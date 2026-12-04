@@ -7,7 +7,10 @@
  *  record storefront_http, but nothing acted on it. See lib/web-alive.mjs for the rules and the measurement.
  *
  *  QUEUE: sites with an open miss due a second look (RETRY_DAYS), then sites whose last recorded answer was an
- *  error, then never opened, then oldest. Each site is its own host, so this spends none of the Shopify budget.
+ *  error, then never opened, then oldest. None of them are on Shopify, so this spends none of that budget.
+ *
+ *  SHARED SERVERS: hosted platforms put thousands of shops on one address, so each name is looked up first and one
+ *  address gets one visit at a time, a pause between, at most PER_SERVER a run, and none once it stops answering.
  *
  *  Path stores (selar.com/m/<seller>) are left out: they all sit on one host, and selar-enrich reads them.
  *
@@ -24,7 +27,8 @@
  *  commerce dying at once. */
 import postgres from "postgres";
 import { logChurn } from "./lib/churn.mjs";
-import { batchHealth, judgeHome, missesNeeded, mixBatches, RETRY_DAYS } from "./lib/web-alive.mjs";
+import { dnsTrouble, resolveStore } from "./lib/dns-state.mjs";
+import { batchHealth, judgeHome, missesNeeded, mixBatches, politeOpener, RETRY_DAYS, spreadServers } from "./lib/web-alive.mjs";
 
 const DRY = process.argv.includes("--dry");
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
@@ -55,9 +59,9 @@ async function main() {
   if (!process.env.DATABASE_URL) { console.error("DATABASE_URL not set (--env-file=.env.local)"); process.exit(2); }
   const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: 2, idle_timeout: 20, connect_timeout: 30,
     connection: { statement_timeout: 120000, lock_timeout: 10000 } });
-  const tally = { alive: 0, unknown: 0, broken: 0, gone: 0 }; let dead = 0, firstMiss = 0, recovered = 0, done = 0, skipped = 0;
+  const tally = { alive: 0, unknown: 0, broken: 0, gone: 0 }; let dead = 0, firstMiss = 0, recovered = 0, done = 0, skipped = 0, refused = 0;
   try {
-    const rows = await sql`
+    const due = await sql`
       SELECT domain, country, COALESCE(live_miss, 0) AS miss, storefront_http AS was
         FROM imported_stores
        WHERE published AND lower(platform) <> 'shopify' AND position('/' in domain) = 0 AND country = ANY(${COUNTRIES})
@@ -70,23 +74,32 @@ async function main() {
                   AND storefront_checked_at < now() - make_interval(days => ${RETRY_DAYS}::int)))
        ORDER BY (COALESCE(live_miss, 0) > 0) DESC, (storefront_http >= 500 OR storefront_http IN (402, 404, 410)) DESC NULLS LAST,
                 storefront_checked_at NULLS FIRST
-       LIMIT ${LIMIT}`;
+       LIMIT ${LIMIT * 4}`;       // more than we open: a platform at the front of the queue is cut to PER_SERVER
+    let n = 0; await Promise.all(Array.from({ length: 40 }, async () => {
+      while (n < due.length) { const r = due[n++]; const { ips, failed } = await resolveStore(r.domain); r.server = [...ips].sort()[0] ?? null; r.noAnswer = failed; } }));
+    const noAnswer = due.filter((r) => r.noAnswer).length;
+    if (dnsTrouble(noAnswer, due.length)) { console.error(`!! ${noAnswer}/${due.length} lookups failed — that is our line. Nothing opened.`); process.exitCode = 1; return; }
+    const rows = spreadServers(due.filter((r) => !r.noAnswer), LIMIT);        // our lookup failed: leave the store as it was
+    const opener = politeOpener(open);
     console.log(`web-liveness: ${rows.length.toLocaleString()} non-Shopify lead(s) due in ${COUNTRIES.length} market(s), conc ${CONC}${DRY ? " [DRY — no writes]" : ""}`);
 
     for (const batch of mixBatches(rows, failedBefore, BATCH)) {
       const look = async (list, conc) => { let i = 0; await Promise.all(Array.from({ length: Math.min(conc, list.length) }, async () => {
-        while (i < list.length) { const r = list[i++]; r.got = await open(r.domain); r.v = judgeHome(r.got); } })); };
+        while (i < list.length) { const r = list[i++]; const g = await opener.visit(r); if (!g.refused || !r.got) r.got = g; r.v = judgeHome(r.got); } })); };
       await look(batch, CONC);
       const again = batch.filter((r) => r.v.state === "gone" || r.v.state === "broken");
       if (again.length) { await sleep(5000); await look(again, 4); }              // a blip doesn't survive a second, slower try
 
-      const health = batchHealth(batch, failedBefore);
+      // A server that went silent on us says nothing about the shops on it. Nothing is saved for them.
+      const judged = batch.filter((r) => !r.got.refused && !(r.got.error && opener.shut(r.server)));
+      refused += batch.length - judged.length;
+      const health = batchHealth(judged, failedBefore);
       if (health === "outage") {
-        console.error(`!! ${batch.filter((r) => r.got.error).length}/${batch.length} sites did not answer — that is our connection, not theirs. Batch discarded, stopping.`);
+        console.error(`!! ${judged.filter((r) => r.got.error).length}/${judged.length} sites did not answer — that is our connection, not theirs. Batch discarded, stopping.`);
         process.exitCode = 1; break;
       }
       const deaths = [];
-      for (const r of batch) {
+      for (const r of judged) {
         if (health === "too_few" && r.got.error) { skipped++; continue; }         // can't rule out our own line: leave it queued
         const { state, why } = r.v; tally[state]++; done++;
         const failed = state === "gone" || state === "broken";
@@ -103,7 +116,8 @@ async function main() {
       if (deaths.length && !DRY) await logChurn(sql, deaths, "dead");
     }
     console.log(`\nDone${DRY ? " [DRY]" : ""}. ${done} opened · ${tally.alive} alive · ${tally.unknown} behind a wall (no verdict) · ${tally.broken} broken · ${tally.gone} gone` +
-      ` · ${dead} marked dead · ${firstMiss} awaiting another look · ${recovered} recovered${skipped ? ` · ${skipped} left for a bigger batch` : ""}`);
+      ` · ${dead} marked dead · ${firstMiss} awaiting another look · ${recovered} recovered${skipped ? ` · ${skipped} left for a bigger batch` : ""}` +
+      (refused ? ` · ${refused} on servers that stopped answering us (${opener.shutServers().join(", ")}), left as they were` : ""));
   } finally { await sql.end({ timeout: 5 }); }
 }
 main().catch((e) => { console.error("failed:", e.message); process.exit(1); });
