@@ -1,7 +1,7 @@
 // node --test scripts/lib/web-alive.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { judgeHome, missesNeeded } from "./web-alive.mjs";
+import { batchHealth, judgeHome, missesNeeded, mixBatches, RELOOKS } from "./web-alive.mjs";
 
 const shop = `<title>Shop</title><body>${"Fresh coffee beans roasted in Nairobi, add to cart. ".repeat(80)}</body>`;
 
@@ -31,4 +31,26 @@ test("coming soon, or a redirect to another site, says nothing either way", () =
   assert.equal(judgeHome({ status: 200, html: "<title>Coming Soon</title>", domain: "x.co.ke", url: "https://x.co.ke/" }).state, "unknown");
   assert.equal(judgeHome({ status: 200, html: shop, domain: "x.co.ke", url: "https://elsewhere.com/" }).state, "unknown");
   assert.equal(judgeHome({ status: 200, html: shop, domain: "x.co.ke", url: "https://shop.x.co.ke/" }).state, "alive");
+});
+
+test("no such name or a refused connection is gone; a timeout or bad certificate needs a third look", () => {
+  for (const error of ["ENOTFOUND", "ECONNREFUSED"]) assert.equal(judgeHome({ error }).state, "gone");
+  for (const error of ["TimeoutError", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID"])
+    assert.equal(judgeHome({ error }).state, "broken", error);
+});
+test("our own failed lookup says nothing about the site", () => assert.equal(judgeHome({ error: "EAI_AGAIN" }).state, "unknown"));
+
+const failed = (r) => r.miss > 0;
+test("sites that failed before are spread out, and nothing is dropped", () => {
+  const rows = [...Array(90)].map((_, i) => ({ id: i, miss: 1 })).concat([...Array(400)].map((_, i) => ({ id: 1000 + i, miss: 0 })));
+  const batches = mixBatches(rows, failed, 100);
+  assert.equal(new Set(batches.flat().map((r) => r.id)).size, 490);
+  for (const b of batches) { assert.ok(b.length <= 100); assert.ok(b.filter(failed).length <= RELOOKS); }
+});
+test("repeat failures alone never look like our outage; ordinary sites going silent do", () => {
+  const b = (againDown, freshDown) => [...[...Array(30)].map((_, i) => ({ miss: 1, got: i < againDown ? { error: "ENOTFOUND" } : {} })),
+    ...[...Array(70)].map((_, i) => ({ miss: 0, got: i < freshDown ? { error: "TimeoutError" } : {} }))];
+  assert.equal(batchHealth(b(30, 2), failed), "ok");
+  assert.equal(batchHealth(b(0, 40), failed), "outage");
+  assert.equal(batchHealth(b(30, 0).slice(0, 40), failed), "too_few");
 });

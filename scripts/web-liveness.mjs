@@ -16,18 +16,23 @@
  *  focus-liveness's DNS look (14 days) can't wipe the miss before our second look (5 days). Never last_alive_at
  *  or verified_checked_at. Deaths go through lib/churn.mjs.
  *
- *  OUR OWN OUTAGE: results are written 100 at a time, and a batch where more than a fifth of the sites did not
- *  answer is thrown away and stops the run: that is our line, not a fifth of African commerce dying at once. */
+ *  OTHER LANES' MISSES: woo-checkout-probe and focus-liveness raise live_miss too, often hours before we get here.
+ *  A site with an open miss waits until that miss is RETRY_DAYS old, so one bad day can't supply both.
+ *
+ *  OUR OWN OUTAGE: results are written 100 at a time, and a batch where more than a fifth of the sites that
+ *  were fine last time did not answer is thrown away and stops the run: that is our line, not a fifth of African
+ *  commerce dying at once. */
 import postgres from "postgres";
 import { logChurn } from "./lib/churn.mjs";
-import { judgeHome, missesNeeded, RETRY_DAYS } from "./lib/web-alive.mjs";
+import { batchHealth, judgeHome, missesNeeded, mixBatches, RETRY_DAYS } from "./lib/web-alive.mjs";
 
 const DRY = process.argv.includes("--dry");
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const LIMIT = Number(arg("--limit", 1200));
 const CONC = Number(arg("--concurrency", 12));
 const RECHECK = Number(arg("--recheck-days", 14));
-const BATCH = 100, MAX_SILENT = 0.2;
+const BATCH = 100;
+const failedBefore = (r) => r.miss > 0 || r.was >= 500 || [402, 404, 410].includes(r.was);
 // Verbatim from lib/markets.ts VISIBLE_MARKETS.
 const VISIBLE = ["ZA", "KE", "NG", "EG", "MA", "GH", "TZ", "UG", "DZ", "TN", "CI", "SN", "MU", "MZ", "CM", "BW", "AO", "NA", "RW", "ZM", "ET", "ZW", "LY", "MW", "SO", "LS", "SZ"];
 const COUNTRIES = arg("--country", VISIBLE.join(",")).toUpperCase().split(",").map((c) => c.trim()).filter((c) => VISIBLE.includes(c));
@@ -50,7 +55,7 @@ async function main() {
   if (!process.env.DATABASE_URL) { console.error("DATABASE_URL not set (--env-file=.env.local)"); process.exit(2); }
   const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: 2, idle_timeout: 20, connect_timeout: 30,
     connection: { statement_timeout: 120000, lock_timeout: 10000 } });
-  const tally = { alive: 0, unknown: 0, broken: 0, gone: 0 }; let dead = 0, firstMiss = 0, recovered = 0, done = 0;
+  const tally = { alive: 0, unknown: 0, broken: 0, gone: 0 }; let dead = 0, firstMiss = 0, recovered = 0, done = 0, skipped = 0;
   try {
     const rows = await sql`
       SELECT domain, country, COALESCE(live_miss, 0) AS miss, storefront_http AS was
@@ -58,6 +63,7 @@ async function main() {
        WHERE published AND lower(platform) <> 'shopify' AND position('/' in domain) = 0 AND country = ANY(${COUNTRIES})
          AND COALESCE(live_status, '') NOT IN ('dead', 'migrated')
          AND COALESCE(activity_tier, '') <> 'not_a_store'
+         AND (COALESCE(live_miss, 0) = 0 OR live_checked_at IS NULL OR live_checked_at < now() - make_interval(days => ${RETRY_DAYS}::int))
          AND (storefront_checked_at IS NULL
               OR storefront_checked_at < now() - make_interval(days => ${RECHECK}::int)
               OR ((COALESCE(live_miss, 0) > 0 OR storefront_http >= 500 OR storefront_http IN (402, 404, 410))
@@ -67,21 +73,21 @@ async function main() {
        LIMIT ${LIMIT}`;
     console.log(`web-liveness: ${rows.length.toLocaleString()} non-Shopify lead(s) due in ${COUNTRIES.length} market(s), conc ${CONC}${DRY ? " [DRY — no writes]" : ""}`);
 
-    for (let b = 0; b < rows.length; b += BATCH) {
-      const batch = rows.slice(b, b + BATCH);
+    for (const batch of mixBatches(rows, failedBefore, BATCH)) {
       const look = async (list, conc) => { let i = 0; await Promise.all(Array.from({ length: Math.min(conc, list.length) }, async () => {
         while (i < list.length) { const r = list[i++]; r.got = await open(r.domain); r.v = judgeHome(r.got); } })); };
       await look(batch, CONC);
       const again = batch.filter((r) => r.v.state === "gone" || r.v.state === "broken");
       if (again.length) { await sleep(5000); await look(again, 4); }              // a blip doesn't survive a second, slower try
 
-      const silent = batch.filter((r) => r.got.error).length;
-      if (batch.length >= 20 && silent > MAX_SILENT * batch.length) {
-        console.error(`!! ${silent}/${batch.length} sites did not answer — that is our connection, not theirs. Batch discarded, stopping.`);
+      const health = batchHealth(batch, failedBefore);
+      if (health === "outage") {
+        console.error(`!! ${batch.filter((r) => r.got.error).length}/${batch.length} sites did not answer — that is our connection, not theirs. Batch discarded, stopping.`);
         process.exitCode = 1; break;
       }
       const deaths = [];
       for (const r of batch) {
+        if (health === "too_few" && r.got.error) { skipped++; continue; }         // can't rule out our own line: leave it queued
         const { state, why } = r.v; tally[state]++; done++;
         const failed = state === "gone" || state === "broken";
         const miss = failed ? r.miss + 1 : state === "alive" ? 0 : r.miss;
@@ -97,7 +103,7 @@ async function main() {
       if (deaths.length && !DRY) await logChurn(sql, deaths, "dead");
     }
     console.log(`\nDone${DRY ? " [DRY]" : ""}. ${done} opened · ${tally.alive} alive · ${tally.unknown} behind a wall (no verdict) · ${tally.broken} broken · ${tally.gone} gone` +
-      ` · ${dead} marked dead · ${firstMiss} awaiting another look · ${recovered} recovered`);
+      ` · ${dead} marked dead · ${firstMiss} awaiting another look · ${recovered} recovered${skipped ? ` · ${skipped} left for a bigger batch` : ""}`);
   } finally { await sql.end({ timeout: 5 }); }
 }
 main().catch((e) => { console.error("failed:", e.message); process.exit(1); });
