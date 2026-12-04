@@ -12,8 +12,13 @@
     <key>WorkingDirectory</key>
     <string>/Users/joel/storepulse</string>
     <!-- LUCY. Daily Shopify homepage deep-enrich over the Rain residential IP (2nd Shopify-edge
-         budget). Direct fetch, ~1,200/day pace, newest-first. Rex runs the same lane biggest-first on
+         budget). Direct fetch, newest-first. 5,000/day from 2026-12-04: 2,500 ran with 0.1% throttled.
+         Back to 2,500 if a run is 2% throttled or stops early. Rex runs the same lane biggest-first on
          the home IP (com.tembo.deep-enrich-shopify-rex.plist); see deep-enrich-shopify.sh. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DEEP_LIMIT</key><string>5000</string>
+    </dict>
     <key>StartInterval</key>
     <integer>86400</integer>
     <key>RunAtLoad</key>
