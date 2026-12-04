@@ -23,6 +23,10 @@
  *      stamping it on a mere DNS answer re-dated every death to ~today. verify-liveness owns it
  *      (it only stamps on a real /products.json catalogue), and verified_checked_at keeps this
  *      lane's cheap check from hiding rows from that expensive one.
+ *
+ *  IT CANNOT REOPEN A SHOPIFY SHOP. A frozen or closed shop's name goes on pointing at Shopify, so "still on the
+ *  /24" says nothing about a shop another lane saw closed. Until 2026-12-04 it reset them to active anyway, 14
+ *  days after they were marked dead. meta-liveness re-asks dead shops itself and reopens the ones that answer.
  */
 import postgres from "postgres";
 import { logChurn } from "./lib/churn.mjs";
@@ -58,11 +62,17 @@ try {
       AND (live_checked_at IS NULL OR live_checked_at < now() - (${RECHECK} || ' days')::interval)
     ORDER BY live_checked_at ASC NULLS FIRST ${lim}`;
   console.log(`focus-liveness[${CTY.join(",")}] re-check ≥${RECHECK}d stale: ${rows.length} stores (DNS only, conc ${CONC})`);
-  let active = 0, off = 0, dead = 0, unknown = 0, churn = 0, migrated = 0, pending = 0, done = 0;
+  let active = 0, off = 0, dead = 0, unknown = 0, churn = 0, migrated = 0, pending = 0, closed = 0, done = 0;
   await mapLimit(rows, CONC, async (r) => {
     const isShopify = r.platform === "shopify";
     const st = await state(r.d, isShopify);
     if (st === "unknown") { unknown++; done++; return; }   // nothing written: still due, asked again next run
+    // Closed by a lane that asked Shopify. The name still pointing there is expected, not a recovery.
+    if (st === "active" && isShopify && r.live_status === "dead") {
+      closed++; done++;
+      await sql`UPDATE imported_stores SET live_checked_at = now() WHERE domain = ${r.domain}`.catch(() => {});
+      return;
+    }
     if (st === "active") active++; else if (st === "off_24") off++; else dead++;
     // A DNS answer of any kind (on or off the /24) is the store ANSWERING — it resets the shared
     // miss counter. Only NXDOMAIN is a miss, and it takes DEAD_AFTER of them to write `dead`;
@@ -84,5 +94,6 @@ try {
   const t = rows.length || 1;
   console.log(`done: active ${active} · off_24 ${off} · dead ${dead} · lookup failed ${unknown}  (${Math.round(100 * active / t)}% live)`);
   if (dnsTrouble(unknown, rows.length)) console.log(`  !! ${unknown} lookups failed — DNS trouble on this machine; those stores were left as they were`);
+  if (closed) console.log(`  ${closed} closed Shopify shops still point at Shopify — left closed (meta-liveness re-asks them)`);
   console.log(`  NEW this pass: ${churn} churned + logged (confirmed over ${DEAD_AFTER} checks) · ${pending} first-miss, awaiting confirmation · ${migrated} migration-candidates (Shopify→off_24)`);
 } finally { await sql.end(); }

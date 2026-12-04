@@ -34,6 +34,7 @@ import postgres from "postgres";
 import { applySchema } from "../lib/ensure-schema.ts";
 import { samePlatformFamily } from "../lib/platform-canon.ts";
 import { logChurn } from "./lib/churn.mjs";
+import { shopConnection } from "./lib/shop-connected.mjs";
 
 const DEAD_AFTER = 2;
 const MIGRATE_AFTER = 2;   // consecutive reachable-but-not-Shopify checks before "migrated"
@@ -58,13 +59,13 @@ const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
-async function getOnce(url, timeoutMs) {
+async function getOnce(url, timeoutMs, redirect = "follow") {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     return await fetch(url, {
       signal: ctrl.signal,
-      redirect: "follow",
+      redirect,
       headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
     });
   } catch {
@@ -173,8 +174,16 @@ async function classify(domain) {
     // HTTP failed — DNS tells dead (domain gone) from throttled (still resolves).
     const ips = await dnsResolves(domain);
     if (!ips) return { reachable: false, shopify: false, platform: null, dnsDead: true };
-    if (ips.some((ip) => ip.startsWith("23.227.38."))) // Shopify's range
+    if (ips.some((ip) => ip.startsWith("23.227.38."))) { // Shopify's range
+      // Pointing at Shopify is not the same as having a shop there: a closed or disconnected shop keeps
+      // its DNS and refuses https, which read as healthy here and would undo meta-liveness's verdict.
+      const gone = await shopConnection(domain, async (url) => {
+        const r = await getOnce(url, 9000, "manual");
+        return r && { status: r.status, text: r.status === 409 ? await r.text().catch(() => "") : "" };
+      }).catch(() => null);
+      if (gone === "not_connected") return { reachable: false, shopify: false, platform: null };
       return { reachable: true, shopify: true, platform: "Shopify" };
+    }
     return { reachable: false, shopify: false, platform: null }; // resolves but HTTP-throttled
   }
   // A homepage that 404s/410s is gone — route to the dead path (still 2-miss protected), not the

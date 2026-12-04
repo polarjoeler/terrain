@@ -13,11 +13,12 @@ resolver.setServers((process.env.LIVENESS_DNS || "8.8.8.8,1.1.1.1").split(","));
 const NO_SUCH_NAME = new Set(["ENOTFOUND", "ENODATA"]);
 
 /** → { ips, failed }. ips from the bare name, else www. `failed` = nothing found AND a lookup did not complete,
- *  so "no such name" was not shown. Callers must leave a `failed` store exactly as it was. */
-export async function resolveStore(domain, resolve4 = (h) => resolver.resolve4(h)) {
+ *  so "no such name" was not shown. Callers must leave a `failed` store exactly as it was.
+ *  `exact` asks about the name as given and never falls back to the other spelling. */
+export async function resolveStore(domain, resolve4 = (h) => resolver.resolve4(h), { exact = false } = {}) {
   const bare = domain.replace(/^www\./, "");
   let failed = false;
-  for (const h of [bare, `www.${bare}`]) {
+  for (const h of exact ? [domain] : [bare, `www.${bare}`]) {
     try { const ips = await resolve4(h); if (ips.length) return { ips, failed: false }; }
     catch (e) { if (!NO_SUCH_NAME.has(e?.code)) failed = true; }
   }
