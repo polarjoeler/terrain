@@ -28,10 +28,16 @@ node --env-file=.env.local scripts/heartbeat.mjs text-mine "starting (local 7B)"
 echo "===== text-mine $(date '+%F %T') ====="
 SCOPE="--country $VISIBLE"
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-  OUT=$(node --env-file=.env.local scripts/text-mine.mjs $SCOPE --limit 300 2>&1)
-  echo "$OUT" | grep -E "store\(s\)|mined|error" | head -3
-  # header reads "text-mine: 0 store(s) ..." when nothing is left to mine in this scope.
-  if echo "$OUT" | grep -qE "text-mine: 0 store"; then
+  OUT=$(node --env-file=.env.local scripts/text-mine.mjs $SCOPE --limit 300 2>&1); RC=$?
+  echo "$OUT" | grep -E "store\(s\)|mined|nothing to mine|[Ee]rror" | head -3
+  # A failed run would otherwise be retried back-to-back for the whole window. Stop and let the
+  # next fire try again.
+  if [ $RC -ne 0 ]; then echo "→ text-mine exited $RC; stopping this fire"; break; fi
+  # text-mine.mjs prints "nothing to mine — every banked store is done." when a scope is empty.
+  # This loop used to wait for "text-mine: 0 store(s)", which the script never prints, so an
+  # empty Africa scope re-ran the same ~15s whole-table select back-to-back for the full ~2h
+  # window, every fire, and the rest of the world was never mined.
+  if echo "$OUT" | grep -qE "nothing to mine|text-mine: 0 store"; then
     if [ -n "$SCOPE" ]; then echo "→ Africa drained; mining the rest"; SCOPE=""; continue; fi
     echo "→ backlog drained"; break
   fi
