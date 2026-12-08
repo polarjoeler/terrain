@@ -21,6 +21,7 @@
 import postgres from "postgres";
 import { workReady } from "./lib/work-ready.mjs";
 import { homepageEmail } from "./lib/store-email.mjs";
+import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 
 // LLM backend. LOCAL-FIRST: if LOCAL_LLM_URL is set (an OpenAI-compatible endpoint, e.g. Ollama's
 // http://localhost:11434/v1), enrichment runs there at $0. The paid Anthropic API is used ONLY when
@@ -95,9 +96,9 @@ async function gather(domain) {
     } catch { /* ignore */ }
   }
   const home = await get(`https://${d}`);
-  let title = "", metaDesc = "", socials = {}, email = null;
+  let title = "", metaDesc = "", socials = {}, email = null, html = "";
   if (home) {
-    const html = await home.text().catch(() => "");
+    html = await home.text().catch(() => "");
     title = (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim().slice(0, 160);
     metaDesc = (html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)/i)?.[1]
       || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)/i)?.[1]
@@ -105,7 +106,7 @@ async function gather(domain) {
     socials = extractSocials(html);
     email = homepageEmail(html, domain);   // own-domain only; `domain` keeps a marketplace path
   }
-  return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, email };
+  return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, email, html };
 }
 
 // Nothing to classify from: no catalogue and no descriptive copy. Skip the AI
@@ -174,6 +175,23 @@ async function askLLM(g) {
   throw new Error("no LLM backend: set LOCAL_LLM_URL (local, free) or ALLOW_PAID_ENRICH=1 (paid Anthropic)");
 }
 
+// The homepage is already in hand, so read what the store runs off it too (theme, add-ons, tech,
+// Shopify app names) — the deep scan's reader, at no extra request. This is how stores outside the
+// deep scan's markets, and every new discovery, get a stack. Not banked: homepage_text (too big to keep
+// for every store worldwide) and deep_enriched_at (the deep scan still owns that clock and the text).
+function stackSet(sql, row, html) {
+  if (!html || !STACK_COLS) return sql``;
+  const m = mergeStack(row, readStack(html, { platform: row.platform, domain: row.domain }));
+  return sql`
+      theme              = ${m.theme},
+      plugins            = ${joinOrNull(m.plugins)},
+      technologies       = ${joinOrNull(m.technologies)},
+      subscription_tools = ${joinOrNull(m.subscription_tools)},
+      app_signals        = ${joinOrNull(m.app_signals)},
+      ${m.apps !== undefined ? sql`apps = ${m.apps},` : sql``}`;
+}
+let STACK_COLS = false;
+
 async function processStore(sql, row) {
   const g = await gather(row.domain);
   let category = null, description = null;
@@ -193,6 +211,7 @@ async function processStore(sql, row) {
       facebook    = COALESCE(facebook, ${g.socials.facebook ?? null}),
       tiktok      = COALESCE(tiktok, ${g.socials.tiktok ?? null}),
       email       = COALESCE(email, ${g.email}),
+      ${stackSet(sql, row, g.html)}
       ai_enriched_at = now()
     WHERE domain = ${row.domain}`;
   const tag = category ? `${category}` : lowInfo(g) ? "low-info→skipped" : "no-category";
@@ -222,6 +241,9 @@ async function main() {
         WHERE table_name='imported_stores' AND column_name='ai_enriched_at') present`;
       if (!present) await sql`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS ai_enriched_at TIMESTAMPTZ`;
     }
+    STACK_COLS = !process.env.AI_ENRICH_NO_STACK && (await sql`SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
+    const COLS = sql`i.domain ${STACK_COLS ? sql`, i.platform, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
     const DUE = sql`i.published
         AND (i.live_status IS NULL OR i.live_status NOT IN ('dead', 'migrated'))
         AND i.ai_enriched_at IS NULL
@@ -235,13 +257,13 @@ async function main() {
     // a cost that grows with every store that dies. The full rule is re-checked on imported_stores.
     const rows = await workReady(sql)
       ? await sql`
-        SELECT i.domain FROM store_work w JOIN imported_stores i ON i.domain = w.domain
+        SELECT ${COLS} FROM store_work w JOIN imported_stores i ON i.domain = w.domain
         WHERE w.published AND w.live AND w.ai_at IS NULL
           ${COUNTRIES ? sql`AND w.country = ANY(${COUNTRIES})` : sql``}
           AND ${DUE}
         ORDER BY w.discovered_at DESC NULLS LAST
         ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`
-      : await sql`SELECT i.domain FROM imported_stores i WHERE ${DUE}
+      : await sql`SELECT ${COLS} FROM imported_stores i WHERE ${DUE}
         ORDER BY i.discovered_at DESC NULLS LAST ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
 
     if (!rows.length) { console.log("Nothing to enrich — all live stores already have category + description."); return; }

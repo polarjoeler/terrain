@@ -14,12 +14,16 @@
  *  categorise, which is the point of normalising.
  */
 
+import { APP_DICT } from "./shopify-app-dict.ts";
+
 /** Slugs that appear in app-store URLs but are not installed apps. */
 const APP_SKIP = new Set(["partners", "collections", "browse", "categories", "stores", "search"]);
 
 /** Slug → the name people recognise. Extends the read-path list; anything absent is
  *  title-cased from its slug, which is right for most ("pagefly" → "Pagefly"). */
-const APP_ALIAS: Record<string, string> = {
+// The storefront reader's keys (lib/shopify-app-dict.ts `names`) first; the hand list below wins.
+export const APP_ALIAS: Record<string, string> = {
+  ...APP_DICT.names,
   inbox: "Shopify Inbox", "product-reviews": "Shopify Reviews", geolocation: "Shopify Geolocation",
   "shopify-forms": "Shopify Forms", "shopify-email": "Shopify Email", "shopify-search-and-discovery": "Shopify Search & Discovery",
   judgeme: "Judge.me", "judge-me-product-reviews-testimonials": "Judge.me",
@@ -51,7 +55,7 @@ function canonOne(part: string): string | null {
  *  (keeping the first spelling seen), and rejoins with a single ';'. */
 export function canonicalApps(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const out: string[] = [];
+  const out: { name: string; fromLink: boolean }[] = [];
   const seen = new Set<string>();
   for (const part of raw.split(/[;|]/)) {
     const name = canonOne(part);
@@ -59,10 +63,22 @@ export function canonicalApps(raw: string | null | undefined): string | null {
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(name);
+    out.push({ name, fromLink: APP_LINK.test(part) });
   }
-  return out.length ? out.join(";") : null;
+  // A store can carry the same app twice: once as a data import's listing name ("Judge.me Product
+  // Reviews") and once as the app-store link our storefront reader adds ("Judge.me"). Keep the
+  // import's fuller name. Only a link-derived name is ever dropped, and only when an imported name
+  // starts with it (4+ letters, so "Pop" can't swallow "Popup Builder").
+  const squash = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const named = out.filter((a) => !a.fromLink).map((a) => squash(a.name));
+  const kept = out.filter((a) => {
+    if (!a.fromLink) return true;
+    const k = squash(a.name);
+    return k.length < 4 || !named.some((n) => n !== k && n.startsWith(k));
+  });
+  return kept.length ? kept.map((a) => a.name).join(";") : null;
 }
+const APP_LINK = /apps\.shopify\.com\//i;
 
 /** Parse a canonical (or raw) value into app names — for facets and categorisation. */
 export function appList(raw: string | null | undefined): string[] {

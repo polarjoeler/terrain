@@ -20,6 +20,7 @@ import { db as sharedDb } from "./db";
 import { EMAIL_TOOLS, HARD_NOT_TRADING } from "./store-signals.ts";
 import { ROW_CAP } from "./browse-limits";
 import { socialUrl } from "./social";
+import { appList } from "./apps-canon.ts";
 
 export { ROW_CAP, ORDER };
 
@@ -985,8 +986,9 @@ export async function browseExportRows(f: BrowseFilters = {}): Promise<{ header:
     LIMIT ${EXPORT_CAP}`;
   // Shopify add-ons live in `apps` (apps.shopify.com slugs); every other CMS exposes them as `plugins`
   // (wp-content/plugins, /modules/…) + cross-platform third-party `technologies` (Klaviyo, Gorgias, …).
-  // Normalise `apps` to bare slugs so the column reads the same across platforms.
-  const appSlugs = (s: unknown) => String(s ?? "").match(/apps\.shopify\.com\/([a-z0-9][a-z0-9-]*)/gi)?.map((u) => u.split("/").pop()).join("; ") || null;
+  // `apps` holds two feeder forms (app-store links, and listing names from imports); export app NAMES
+  // for both via the shared canonicaliser. Reading only the links dropped every imported name.
+  const appSlugs = (s: unknown) => appList(s == null ? null : String(s)).join("; ") || null;
   // `shipping_providers` is the Shopify checkout read; `logistics_apps` is the cross-platform homepage
   // carrier fingerprint (Bob Go, Pargo, TUNL…). Merge them so non-Shopify stores show shipping too.
   const shipMerged = (a: unknown, b: unknown) => [...new Set(`${a ?? ""};${b ?? ""}`.split(";").map((x) => x.trim()).filter(Boolean))].join("; ") || null;

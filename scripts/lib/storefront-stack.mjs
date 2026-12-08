@@ -11,6 +11,7 @@
  * Pure functions, no network, no DB.
  */
 import { platformAddons } from "./platform-addons.mjs";
+import { APP_DICT } from "../../lib/shopify-app-dict.ts";
 
 // WordPress/Woo theme + plugins live in asset paths. Works for any WP-based store.
 export const wpTheme = (h) => { const m = h.match(/wp-content\/themes\/([a-z0-9_-]+)/i); return m ? m[1].toLowerCase() : null; };
@@ -30,11 +31,16 @@ export function shopifyTheme(h) {
   return name && /^[A-Za-z][A-Za-z0-9 &'.-]{1,24}$/.test(name) ? name : null;
 }
 
-// Shopify app signals, two shapes:
+// Shopify app signals, three shapes:
+//  - App blocks and embeds name their app outright in the page:
+//      shopify://apps/<app-handle>/blocks/<block>/<uuid>
+//    → "app:<app-handle>" (judge-me-reviews, instafeed, microsoft-clarity). The handle is the app's
+//    own, stable across stores and releases, so it is the best key we get. Not every app prints one.
 //  - App embeds / theme app extensions load assets from
-//      cdn.shopify.com/extensions/<extension-uuid>/<handle-or-version>/assets/…
-//    The uuid is stable per app across every store that installs it; the handle is often (not
-//    always) readable ("pushowl-365", "all-in-one-discount-70"). Trailing "-<build>" is stripped.
+//      cdn.shopify.com/extensions/<uuid>/<handle-or-version>/assets/…
+//    The uuid changes with every release of the app (Judge.me's moved from 01a23a28… to 01a254ef…
+//    between 3 and 8 Dec 2026), so it identifies nothing durable; the folder name is the useful part
+//    and is often (not always) readable ("pushowl-365"). Trailing "-<build>" is stripped.
 //  - ScriptTag apps are listed in the storefront's asyncLoad `var urls = [...]`, one URL per app,
 //    usually on the vendor's own host (cdn.nfcube.com = Instafeed). Some are proxied through
 //    cdn.shopify.com/proxy/<hash>/<vendor-host>/… — the vendor host is the part after the hash.
@@ -52,6 +58,7 @@ export function shopifyAppSignals(h) {
     if (!embeds.get(uuid)) embeds.set(uuid, handle);
   }
   const out = new Set([...embeds].map(([uuid, handle]) => `embed:${uuid}:${handle}`));
+  for (const m of src.matchAll(/shopify:\/\/apps\/([a-z0-9][a-z0-9-]{1,80})\/blocks\//gi)) out.add(`app:${m[1].toLowerCase()}`);
   const urls = (src.match(/var urls\s*=\s*\[([^\]]*)\]/) || [, ""])[1];
   for (const m of urls.matchAll(/(?:https?:)?\/\/([^/"\s]+)(\/[^"\s]*)?/gi)) { // protocol-relative too ("//cdn.shopify.com/proxy/…")
     let host = m[1].toLowerCase();
@@ -59,6 +66,89 @@ export function shopifyAppSignals(h) {
     if (host && !SCRIPT_HOST_SKIP.test(host)) out.add(`script:${host}`);
   }
   return [...out].sort();
+}
+
+// ── Naming: raw signals → one key per app (lib/shopify-app-dict.ts) ────────────────────────────
+// A key is written to `apps` as https://apps.shopify.com/<key>, the form the Explorer's Apps facet,
+// filter, drawer and export already read. The raw signals stay in app_signals, so a better dictionary
+// is re-applied to every store with scripts/app-names.mjs --apply and no store is fetched again.
+
+// A real, open Shopify storefront. A bot-check page, an error page or the password page carries no
+// app code, and reading one as "no apps" would wrongly delete every app we had recorded.
+export const isShopifyStorefront = (h) =>
+  /Shopify\.theme\s*=/.test(h) && !/template-password|\/password["'?#]|"template":"password"/i.test(h);
+
+// Folder names that are build labels or generic words, never an app's name.
+const FOLDER_NOISE = [
+  /^\d/, /^v\d/, /^version[_-]/, /utc--/, /^main-[0-9a-f]{5,}/, /(^|-)[0-9a-f]{7,}(-|$)/, /network-access/,
+  /-ext(-|$)/, /^[a-z]{1,2}$/, /-[a-z0-9]*\d[a-z0-9]*-[a-z]{2}$/,
+];
+const stripBuild = (f) => f.replace(/(-\d+(\.\d+)*)+$/, "");
+export function folderKey(folder) {
+  const f = (folder || "").toLowerCase();
+  if (!f) return null;
+  if (f in APP_DICT.folders) return APP_DICT.folders[f] || null;
+  const k = stripBuild(f);
+  if (k in APP_DICT.folders) return APP_DICT.folders[k] || null;
+  return KNOWN.has(k) ? k : null;
+}
+/** A folder name that could be an app's name — the test `--known` uses to grow the list. */
+export function folderCandidate(folder) {
+  const f = (folder || "").toLowerCase();
+  const k = stripBuild(f);
+  if (!k || FOLDER_NOISE.some((re) => re.test(f) || re.test(k)) || !/^[a-z][a-z0-9-]{2,60}$/.test(k)) return null;
+  return k;
+}
+// Only folders seen on several stores are shown. A custom app built for one shop is usually named
+// after that shop, and an unlisted folder stays in app_signals until `app-names.mjs --known` adds it.
+const KNOWN = new Set(APP_DICT.known);
+export function hostKey(host) {
+  const h = (host || "").toLowerCase();
+  if (h in APP_DICT.hosts) return APP_DICT.hosts[h] || null;
+  for (let i = h.indexOf("."); i >= 0; i = h.indexOf(".", i + 1)) {
+    const suffix = h.slice(i);
+    if (suffix in APP_DICT.hosts) return APP_DICT.hosts[suffix] || null;
+  }
+  return null; // an unknown ScriptTag host is a CDN or a stranger, not a name
+}
+export const handleKey = (h) => APP_DICT.handles[h] ?? h;
+
+/** The app keys a set of raw signals names. Bookkeeping ("wrote:") tokens are ignored. */
+export function resolveApps(signals) {
+  const keys = new Set();
+  for (const t of signals || []) {
+    let k = null;
+    if (t.startsWith("app:")) k = handleKey(t.slice(4));
+    else if (t.startsWith("embed:")) k = folderKey(t.split(":")[2]);
+    else if (t.startsWith("script:")) k = hostKey(t.slice(7));
+    if (k) keys.add(k);
+  }
+  return keys;
+}
+
+const APP_URL = /apps\.shopify\.com\/([a-z0-9][a-z0-9-]*)/i;
+const splitList = (raw) => (Array.isArray(raw) ? raw : (raw || "").split(";")).map((x) => x.trim()).filter(Boolean);
+
+/**
+ * Fold a new reading into the store's `apps`. Only what WE added is ever removed: the keys we wrote
+ * are remembered as "wrote:<key>" tokens in app_signals, so an app the store has since uninstalled
+ * drops out, while an app a data import listed is never touched. Returns the new `apps` value, the
+ * bookkeeping tokens to keep in app_signals, and what changed.
+ */
+export function mergeApps(rowApps, rowSignals, newSignals) {
+  const now = resolveApps(newSignals);
+  const wroteBefore = new Set(splitList(rowSignals).filter((t) => t.startsWith("wrote:")).map((t) => t.slice(6)));
+  const removed = [...wroteBefore].filter((k) => !now.has(k));
+  const parts = (rowApps || "").split(/[;|]/).map((x) => x.trim()).filter(Boolean)
+    .filter((p) => { const m = p.match(APP_URL); return !(m && removed.includes(m[1].toLowerCase())); });
+  const have = new Set(parts.map((p) => p.match(APP_URL)?.[1]?.toLowerCase()).filter(Boolean));
+  const added = [];
+  const wrote = [];
+  for (const k of [...now].sort()) {
+    if (!have.has(k)) { parts.push(`https://apps.shopify.com/${k}`); added.push(k); wrote.push(k); }
+    else if (wroteBefore.has(k)) wrote.push(k); // still there, still ours
+  }
+  return { apps: parts.length ? parts.join(";") : null, wrote: wrote.map((k) => `wrote:${k}`), added, removed };
 }
 
 // Add-on/module slugs — NOT WordPress-only. WP/Woo expose plugins under wp-content/plugins; PrestaShop
@@ -118,7 +208,10 @@ export const union = (existing, found) => {
  */
 export function readStack(html, { platform = null, domain = "", extraPlugins = [] } = {}) {
   const addons = platformAddons(html, domain);
+  const shopify = (platform || "").toLowerCase() === "shopify";
   return {
+    shopify,
+    storefront: isShopifyStorefront(html),
     theme: wpTheme(html) || shopifyTheme(html) || addons.theme || null,
     plugins: [...new Set([...cmsPlugins(html, platform), ...addons.plugins, ...extraPlugins])],
     tech: techFingerprints(html),
@@ -131,17 +224,35 @@ export function readStack(html, { platform = null, domain = "", extraPlugins = [
 /**
  * Merge a reading into a store's current values. Non-destructive, as deep-enrich always was:
  * theme fills only when empty (never clobber an imported value), lists UNION with what is there.
- * app_signals is ours alone (no import writes it), so it is REPLACED: it is the latest reading.
+ * app_signals is ours alone (no import writes it), so it is REPLACED: it is the latest reading,
+ * plus the "wrote:" tokens mergeApps keeps.
+ *
+ * `apps` is returned only for a Shopify row that was read WITH its apps and app_signals columns
+ * (`m.apps === undefined` means "don't write apps"). A page that isn't an open storefront leaves
+ * both app columns as they were.
  */
 export function mergeStack(row, s) {
-  return {
+  const out = {
     theme: row.theme || s.theme || null,
     plugins: union(row.plugins, s.plugins),
     technologies: union(row.technologies, s.tech),
     subscription_tools: union(row.subscription_tools, s.subs),
     app_signals: s.appSignals,
     homepage_text: s.text || null,
+    apps: undefined,
+    appsAdded: [],
+    appsRemoved: [],
   };
+  if (!s.shopify) return out;
+  if (!s.storefront) { out.app_signals = "app_signals" in row ? splitList(row.app_signals) : s.appSignals; return out; }
+  if ("apps" in row && "app_signals" in row) {
+    const a = mergeApps(row.apps, row.app_signals, s.appSignals);
+    out.apps = a.apps;
+    out.app_signals = [...s.appSignals, ...a.wrote];
+    out.appsAdded = a.added;
+    out.appsRemoved = a.removed;
+  }
+  return out;
 }
 
 const joinOrNull = (a) => (a.length ? a.join(";") : null);

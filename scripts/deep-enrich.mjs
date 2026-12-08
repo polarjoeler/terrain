@@ -105,16 +105,24 @@ async function main() {
       console.log("app_signals column present."); return;
     }
     const HAS_APP_SIGNALS = await hasCol("app_signals");
+    // A Shopify row is read WITH apps/app_signals so mergeStack can fold the app names it finds into
+    // `apps` (and take back ones it added that have since gone). Without them it never writes apps.
+    const appCols = HAS_APP_SIGNALS ? sql`, apps, app_signals` : sql``;
 
     // Default scope: every non-Shopify CMS (own-domain fetch, no Shopify-edge budget).
     const platFilter = platArg
       ? sql`AND LOWER(platform) = ${platArg}`
       : sql`AND platform IS NOT NULL AND LOWER(platform) <> 'shopify'`;
     const waiting = Object.keys(readWaiting(WAIT_FILE));
+    // Shopify stores scanned before the stack reader existed (#223, 3 Dec 2026) have no theme or app
+    // reading of ours; they are due now rather than at their 90-day rescan. They queue BEHIND stores
+    // never scanned at all (the ORDER BY below), so they only use budget the new stores leave.
+    const STACK_DUE = sql`LOWER(platform) = 'shopify' AND deep_enriched_at < '2026-12-03' AND app_signals IS NULL`;
     const whereCond = sql`published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
       ${platFilter}
       AND UPPER(country) = ANY(${countries})
-      AND (deep_enriched_at IS NULL OR deep_enriched_at < now() - (${REPROBE_DAYS} || ' days')::interval)
+      AND (deep_enriched_at IS NULL OR deep_enriched_at < now() - (${REPROBE_DAYS} || ' days')::interval
+        ${HAS_APP_SIGNALS ? sql`OR (${STACK_DUE})` : sql``})
       ${waiting.length ? sql`AND domain <> ALL(${waiting})` : sql``}`;
     // Prioritise FRESH discoveries (discovered_at DESC) — value-ordering buried brand-new no-revenue
     // stores, so they stayed bare. For a single --platform the plain ORDER BY uses idx_imported_discovered
@@ -126,22 +134,22 @@ async function main() {
     // non-Shopify (~14k rows), so the window-sort is cheap.
     const rows = DOMAINS.length
       ? await sql`
-          SELECT domain, platform, theme, plugins, technologies, subscription_tools
+          SELECT domain, platform, theme, plugins, technologies, subscription_tools ${appCols}
           FROM imported_stores WHERE domain = ANY(${DOMAINS})`
       : platArg
       ? await sql`
-          SELECT domain, platform, theme, plugins, technologies, subscription_tools
+          SELECT domain, platform, theme, plugins, technologies, subscription_tools ${appCols}
           FROM imported_stores WHERE ${whereCond}
-          ORDER BY ${ORDER_ARG === "priority"
+          ORDER BY (deep_enriched_at IS NULL) DESC, ${ORDER_ARG === "priority"
             ? sql`(SELECT p.account_score FROM store_priority p WHERE p.domain = imported_stores.domain) DESC NULLS LAST,`
             : sql``} discovered_at DESC NULLS LAST
           LIMIT ${LIMIT}`
       : await sql`
           WITH cand AS (
-            SELECT domain, platform, theme, plugins, technologies, subscription_tools, discovered_at,
+            SELECT domain, platform, theme, plugins, technologies, subscription_tools ${appCols}, discovered_at,
                    ROW_NUMBER() OVER (PARTITION BY LOWER(platform) ORDER BY discovered_at DESC NULLS LAST) AS rn
             FROM imported_stores WHERE ${whereCond})
-          SELECT domain, platform, theme, plugins, technologies, subscription_tools
+          SELECT domain, platform, theme, plugins, technologies, subscription_tools ${appCols}
           FROM cand
           ORDER BY rn ASC, discovered_at DESC NULLS LAST
           LIMIT ${LIMIT}`;
@@ -149,7 +157,7 @@ async function main() {
     console.log(`Deep-enriching ${rows.length} store(s) at concurrency ${CONC}${DRY ? " [DRY]" : ""}…${waiting.length && !DOMAINS.length ? ` (${waiting.length} throttled lately, left for later)` : ""}\n`);
 
     let idx = 0, checked = 0, ok = 0, unreachable = 0, subs = 0, gained = 0;
-    let throttled = 0, streak = 0, stopped = false;
+    let throttled = 0, streak = 0, stopped = false, appsAdded = 0, appsRemoved = 0;
     const throttledNow = [];
     const why = { frozen: 0, http: 0, not_html: 0, net: 0 };
     async function worker() {
@@ -199,8 +207,10 @@ async function main() {
             subscription_tools = ${joinOrNull(m.subscription_tools)},
             homepage_text = ${m.homepage_text},
             ${HAS_APP_SIGNALS ? sql`app_signals = ${joinOrNull(m.app_signals)},` : sql``}
+            ${m.apps !== undefined ? sql`apps = ${m.apps},` : sql``}
             deep_enriched_at = now()
           WHERE domain = ${clean(r.domain)}`.catch(() => {});
+          appsAdded += m.appsAdded.length; appsRemoved += m.appsRemoved.length;
         }
         if (checked % 25 === 0 || checked === rows.length) console.log(`— ${checked}/${rows.length}  (${ok} scanned, ${unreachable} unreachable, ${throttled} throttled, ${subs} subscription)`);
       }
@@ -209,6 +219,7 @@ async function main() {
     if (throttledNow.length && !DRY) try { saveWaiting(WAIT_FILE, throttledNow); } catch (e) { console.error(`!! could not save the throttled list: ${e.message}`); }
     const pct = checked ? ((100 * throttled) / checked).toFixed(1) : "0.0";
     console.log(`\nDone${DRY ? " [DRY — no writes]" : ""}. ${checked} checked · ${ok} scanned · ${unreachable} unreachable · ${throttled} throttled (${pct}%) · ${gained} gained add-ons · ${subs} with a subscription signal.`);
+    if (appsAdded || appsRemoved) console.log(`  Shopify apps: ${appsAdded} added, ${appsRemoved} gone since the last reading (removed from apps).`);
     console.log(`  unreachable by cause: ${why.frozen} frozen (402) · ${why.http} other HTTP error · ${why.not_html} not HTML · ${why.net} network/DNS/timeout`);
     if (throttled && throttled / checked > 0.1) console.log(`  !! throttled above 10% — this IP is near its ceiling; do not raise --limit.`);
   } finally { await sql.end(); }
