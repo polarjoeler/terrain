@@ -19,16 +19,10 @@
 
 type TechRow = { apps?: string | null; technologies?: string | null; plugins?: string | null };
 
-// apps.shopify.com slugs that are navigation, not installed apps.
-const APP_SKIP = new Set(["partners", "collections", "browse", "categories", "stores"]);
+import { appList } from "./apps-canon.ts";
 
-// Public app slugs with a nicer display name than a naive title-case.
-const APP_ALIAS: Record<string, string> = {
-  inbox: "Shopify Inbox", "product-reviews": "Shopify Reviews", geolocation: "Shopify Geolocation",
-  judgeme: "Judge.me", "klaviyo-email-marketing": "Klaviyo", "customer-privacy-banner": "Privacy Banner",
-  "whatsapp-chat-for-support": "WhatsApp Chat", instafeed: "Instafeed", pagefly: "PageFly",
-  omnisend: "Omnisend", mailchimp: "Mailchimp",
-};
+/** Plugin slugs that are navigation, not add-ons. */
+const APP_SKIP = new Set(["partners", "collections", "browse", "categories", "stores"]);
 
 const titleCase = (slug: string) =>
   slug.split(/[-_]/).filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
@@ -36,14 +30,12 @@ const titleCase = (slug: string) =>
 const split = (raw: string | null | undefined) =>
   (raw ?? "").split(";").map((s) => s.trim()).filter(Boolean);
 
-/** apps.shopify.com URLs → clean app names (falls back to pass-through for already-clean names). */
+/** apps column → clean app names. Both feeder forms (app-store links and listing names), via the
+ *  one canonicaliser the customer table uses (lib/apps-canon.ts), so the drawer and the table agree.
+ *  The old version kept the links and dropped every name once a row had a single link — which a row
+ *  now does whenever the storefront reader adds an app to an imported list. */
 export function appNames(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  const slugs = [...raw.matchAll(/apps\.shopify\.com\/([a-z0-9][a-z0-9-]*)/gi)]
-    .map((m) => m[1].toLowerCase()).filter((s) => !APP_SKIP.has(s));
-  if (slugs.length) return slugs.map((s) => APP_ALIAS[s] ?? titleCase(s));
-  // Already clean, ';'-separated names (e.g. from a snapshot) — keep plausible ones.
-  return split(raw).filter((x) => /^[A-Za-z][A-Za-z0-9 .&'-]{1,28}$/.test(x));
+  return appList(raw);
 }
 
 /** technologies column — already human names; pass through. */

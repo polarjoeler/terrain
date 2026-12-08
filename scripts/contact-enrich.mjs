@@ -899,8 +899,14 @@ async function main() {
     const sizeOrder = hasPriority
       ? sql`(SELECT p.account_score FROM store_priority p WHERE p.domain = imported_stores.domain) DESC NULLS LAST, estimated_monthly_sales DESC NULLS LAST`
       : sql`estimated_monthly_sales DESC NULLS LAST`;
+    // app_signals only once its column exists. Read with `apps` so the stack merge can fold the app
+    // names it finds into apps (lib/storefront-stack.mjs mergeApps); without them apps is not written.
+    const HAS_APP_SIGNALS = (await sql`SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
+    const appCols = HAS_APP_SIGNALS ? sql`, apps, app_signals` : sql``;
+    const appColsS = HAS_APP_SIGNALS ? sql`, s.apps, s.app_signals` : sql``;
     const rows = DOMAINS.length
-      ? await sql`SELECT domain, name, email, platform, category, theme, plugins, technologies, subscription_tools
+      ? await sql`SELECT domain, name, email, platform, category, theme, plugins, technologies, subscription_tools ${appCols}
           FROM imported_stores WHERE domain = ANY(${DOMAINS})`
       : await sql`
         -- Atomic claim-and-take. FOR UPDATE SKIP LOCKED means two workers racing at the same
@@ -926,7 +932,7 @@ async function main() {
         FOR UPDATE SKIP LOCKED
           ) c
          WHERE s.domain = c.domain
-     RETURNING s.domain, s.name, s.email, s.platform, s.category, s.theme, s.plugins, s.technologies, s.subscription_tools`;
+     RETURNING s.domain, s.name, s.email, s.platform, s.category, s.theme, s.plugins, s.technologies, s.subscription_tools ${appColsS}`;
 
     if (!rows.length) { console.log("nothing to do — every candidate store has a fresh contact check."); return; }
 
@@ -948,9 +954,7 @@ async function main() {
 
     // The homepage's stack (what deep-enrich reads) rides along on this write and stamps
     // deep_enriched_at, so the deep lane does not fetch the same page again. Same merge rules as
-    // deep-enrich (lib/storefront-stack.mjs mergeStack). app_signals only once its column exists.
-    const HAS_APP_SIGNALS = (await sql`SELECT 1 FROM information_schema.columns
-      WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
+    // deep-enrich (lib/storefront-stack.mjs mergeStack). HAS_APP_SIGNALS is read above, before the claim.
     const stackSet = (store, s) => {
       if (!s) return sql``;
       const m = mergeStack(store, s);
@@ -961,6 +965,7 @@ async function main() {
               subscription_tools = ${joinOrNull(m.subscription_tools)},
               homepage_text     = ${m.homepage_text},
               ${HAS_APP_SIGNALS ? sql`app_signals = ${joinOrNull(m.app_signals)},` : sql``}
+              ${m.apps !== undefined ? sql`apps = ${m.apps},` : sql``}
               deep_enriched_at  = now(),`;
     };
     let stacked = 0;
