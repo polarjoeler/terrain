@@ -49,15 +49,17 @@ FLOOR=500                                    # stop draining a scope once it's w
 # Rows missing category/description, counted only up to FLOOR+1. REMAIN is used for nothing but the
 # "< FLOOR" drained test, so an exact census is wasted work: the unbounded count(*) was a 13s scan of
 # the whole published slice per loop iteration (10.7% of the DB's total disk reads). LIMIT stops early.
+# It reads store_work (published, live, never AI-read) and only those rows of imported_stores, so it
+# no longer steps over the ~295k published-but-dead rows that sat at the head of the old scan.
 # arg1="focus" scopes to FOCUS countries; else global.
 remaining() {
   local scope="$1"
   FOCUS="$FOCUS" SCOPE="$scope" PROBE=$(( FLOOR + 1 )) node --env-file=.env.local -e "
     import('postgres').then(({default:p})=>{const s=p(process.env.DATABASE_URL,{prepare:false,max:1});
-    const base=\"from imported_stores where published and ai_enriched_at is null and (live_status is null or live_status not in ('dead','migrated')) and (coalesce(category,'')='' or coalesce(description,'')='')\";
+    const base=\"from store_work w join imported_stores i on i.domain=w.domain where w.published and w.live and w.ai_at is null and i.published and i.ai_enriched_at is null and (i.live_status is null or i.live_status not in ('dead','migrated')) and (i.category is null or i.description is null)\";
     const lim=' limit '+Number(process.env.PROBE);
     const q = process.env.SCOPE==='focus'
-      ? s.unsafe('select count(*)::int n from (select 1 '+base+' and upper(country)=any(string_to_array(\$1,\\',\\')) '+lim+') t',[process.env.FOCUS])
+      ? s.unsafe('select count(*)::int n from (select 1 '+base+' and w.country=any(string_to_array(\$1,\\',\\')) '+lim+') t',[process.env.FOCUS])
       : s.unsafe('select count(*)::int n from (select 1 '+base+lim+') t');
     q.then(r=>{console.log(r[0].n);s.end()}).catch(()=>{console.log(-1);s.end()})})" 2>/dev/null
 }

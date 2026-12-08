@@ -11,10 +11,14 @@
  *
  *   node --env-file=.env.local scripts/reconcile-probed.mjs [--dry-run] [--verbose]
  *
- * Every query here is a full-table scan, so a scheduled run does only the two UPDATEs (they report
- * their own counts); the pending breakdown and the per-platform preview run with --dry-run/--verbose.
+ * The candidates come from ONE pass over store_work (the slim per-store table, ~1/4 the size of
+ * imported_stores), and every statement below then touches only those rows by primary key, re-checking
+ * its full rule on imported_stores itself. So the result is the same set of stores as the old
+ * whole-table statements, without reading the whole table three times a run. If store_work is
+ * missing or still backfilling, the statements fall back to scanning imported_stores as before.
  */
 import postgres from "postgres";
+import { workReady } from "./lib/work-ready.mjs";
 const DRY = process.argv.includes("--dry-run");
 // Customer-visible markets (mirror of lib/markets.ts VISIBLE_MARKETS) and the eCommerce-platform rule.
 const VISIBLE = ["ZA","KE","NG","EG","MA","GH","TZ","UG","DZ","TN","CI","SN","MU","MZ","CM","BW","AO","NA","RW","ZM","ET","ZW","LY","MW","SO","LS","SZ"];
@@ -30,7 +34,32 @@ async function main() {
   const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: 3, idle_timeout: 20 });
   try {
     const bare = sql`regexp_replace(i.domain,'^www\\.','')`;
-    const PENDING = sql`i.platform IS NULL AND NOT i.published`;
+
+    // One pass over store_work for every row any step below could touch. Each flag is a superset of
+    // its step's rule (store_work lower-cases platform, '' = NULL or blank; woo_checkout rows always
+    // carry woo_at — checked 2026-12-08, 0 of 93,548 without), and each UPDATE re-checks the exact rule.
+    let cand = null;
+    if (await workReady(sql)) {
+      const lower = (a) => [...new Set(a.map((p) => p.toLowerCase()))];
+      const rows = await sql`
+        SELECT domain,
+          platform = '' AS pend,
+          (has_pay AND live AND NOT not_store AND (pay_woo_plugin OR woo_at IS NOT NULL)) AS ver,
+          (live AND NOT not_store AND country = ANY(${VISIBLE})
+            AND platform = ANY(${lower([...ECOMM_PLATFORMS, ...BUILDER_PLATFORMS])})) AS ecomm
+        FROM store_work
+        WHERE NOT published AND (platform = ''
+          OR (has_pay AND live AND NOT not_store AND (pay_woo_plugin OR woo_at IS NOT NULL))
+          OR (live AND NOT not_store AND country = ANY(${VISIBLE})
+              AND platform = ANY(${lower([...ECOMM_PLATFORMS, ...BUILDER_PLATFORMS])})))`;
+      cand = { pend: [], ver: [], ecomm: [] };
+      for (const r of rows) for (const k of ["pend", "ver", "ecomm"]) if (r[k]) cand[k].push(r.domain);
+      if (REPORT) console.log(`candidates from store_work: pending ${cand.pend.length} · checkout-verified ${cand.ver.length} · eCommerce ${cand.ecomm.length}`);
+    }
+    // Limit a step to its candidates (by primary key), or to nothing extra when store_work is not ready.
+    const only = (k, col = sql`domain`) => (cand ? sql`${col} = ANY(${cand[k]}) AND` : sql``);
+
+    const PENDING = sql`${only("pend", sql`i.domain`)} i.platform IS NULL AND NOT i.published`;
 
     if (REPORT) {
       const [pre] = await sql`
@@ -69,7 +98,7 @@ async function main() {
     // pending-bucket reconcile above only looks at platform-NULL rows via the CMS classifier. So every
     // woo-checkout confirmation silently stayed hidden (≈1k ZA/KE/NG at first run). Publish them here —
     // the gateway IS the liveness proof — excluding anything since marked dead/migrated or not_a_store.
-    const VERIFIED = sql`NOT published
+    const VERIFIED = sql`${only("ver")} NOT published
       AND payments_source IN ('woo_checkout','woo_plugin')
       AND payments IS NOT NULL AND payments <> ''
       AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
@@ -91,7 +120,7 @@ async function main() {
     // WooCommerce (the plugin sits on plenty of non-shops — it waits for the checkout probe), X-Cart
     // (its 'xcart' signature matched clinics and wine estates), VTEX (crux-ranked misreads), Selar
     // (banked by decision), and account./mail./cpanel.-style hosts that aren't storefronts.
-    const ECOMM = sql`NOT published AND upper(country) = ANY(${VISIBLE})
+    const ECOMM = sql`${only("ecomm")} NOT published AND upper(country) = ANY(${VISIBLE})
       AND domain NOT LIKE 'www.%' AND domain NOT LIKE '%/%'
       AND domain !~ '^(account|accounts|mail|webmail|cpanel|admin|checkout|login|auth|cdn|api)\\.'
       AND (live_status IS NULL OR live_status NOT IN ('dead','migrated')) AND activity_tier IS DISTINCT FROM 'not_a_store'
