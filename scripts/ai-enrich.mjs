@@ -19,6 +19,7 @@
  */
 
 import postgres from "postgres";
+import { workReady } from "./lib/work-ready.mjs";
 import { homepageEmail } from "./lib/store-email.mjs";
 
 // LLM backend. LOCAL-FIRST: if LOCAL_LLM_URL is set (an OpenAI-compatible endpoint, e.g. Ollama's
@@ -221,19 +222,27 @@ async function main() {
         WHERE table_name='imported_stores' AND column_name='ai_enriched_at') present`;
       if (!present) await sql`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS ai_enriched_at TIMESTAMPTZ`;
     }
-    const rows = await sql`
-      SELECT domain FROM imported_stores
-      WHERE published
-        AND (live_status IS NULL OR live_status NOT IN ('dead', 'migrated'))
-        AND ai_enriched_at IS NULL
-        AND (category IS NULL OR description IS NULL)
-        ${COUNTRIES ? sql`AND UPPER(country) = ANY(${COUNTRIES})` : sql``}
-      -- Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
-      -- stores bare (category/email near 0% on this week's stores). Order by discovered_at DESC — newest
-      -- first — which uses idx_imported_discovered (an index scan, not an explicit sort), so even the
-      -- --all cron stays fast on the busy DB instead of timing out on a full sort.
-      ORDER BY discovered_at DESC NULLS LAST
-      ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
+    const DUE = sql`i.published
+        AND (i.live_status IS NULL OR i.live_status NOT IN ('dead', 'migrated'))
+        AND i.ai_enriched_at IS NULL
+        AND (i.category IS NULL OR i.description IS NULL)
+        ${COUNTRIES ? sql`AND UPPER(i.country) = ANY(${COUNTRIES})` : sql``}`;
+    // Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
+    // stores bare (category/email near 0% on this week's stores), so newest first (discovered_at DESC).
+    // The due stores are found on store_work (published, live, never AI-read: ~100k rows), and only those
+    // are read from imported_stores, by primary key. Walking imported_stores' own queue index instead
+    // meant stepping over ~295k published-but-dead rows at its newest end on every pick (2026-12-08),
+    // a cost that grows with every store that dies. The full rule is re-checked on imported_stores.
+    const rows = await workReady(sql)
+      ? await sql`
+        SELECT i.domain FROM store_work w JOIN imported_stores i ON i.domain = w.domain
+        WHERE w.published AND w.live AND w.ai_at IS NULL
+          ${COUNTRIES ? sql`AND w.country = ANY(${COUNTRIES})` : sql``}
+          AND ${DUE}
+        ORDER BY w.discovered_at DESC NULLS LAST
+        ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`
+      : await sql`SELECT i.domain FROM imported_stores i WHERE ${DUE}
+        ORDER BY i.discovered_at DESC NULLS LAST ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
 
     if (!rows.length) { console.log("Nothing to enrich — all live stores already have category + description."); return; }
     console.log(`Enriching ${rows.length} store(s)${DRY ? " [DRY]" : ""} at concurrency ${CONCURRENCY}…\n`);
