@@ -19,6 +19,7 @@
  */
 
 import postgres from "postgres";
+import { workReady } from "./lib/work-ready.mjs";
 import { homepageEmail } from "./lib/store-email.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 
@@ -242,20 +243,28 @@ async function main() {
     }
     STACK_COLS = !process.env.AI_ENRICH_NO_STACK && (await sql`SELECT 1 FROM information_schema.columns
       WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
-    const rows = await sql`
-      SELECT domain ${STACK_COLS ? sql`, platform, theme, plugins, technologies, subscription_tools, apps, app_signals` : sql``}
-      FROM imported_stores
-      WHERE published
-        AND (live_status IS NULL OR live_status NOT IN ('dead', 'migrated'))
-        AND ai_enriched_at IS NULL
-        AND (category IS NULL OR description IS NULL)
-        ${COUNTRIES ? sql`AND UPPER(country) = ANY(${COUNTRIES})` : sql``}
-      -- Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
-      -- stores bare (category/email near 0% on this week's stores). Order by discovered_at DESC — newest
-      -- first — which uses idx_imported_discovered (an index scan, not an explicit sort), so even the
-      -- --all cron stays fast on the busy DB instead of timing out on a full sort.
-      ORDER BY discovered_at DESC NULLS LAST
-      ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
+    const COLS = sql`i.domain ${STACK_COLS ? sql`, i.platform, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
+    const DUE = sql`i.published
+        AND (i.live_status IS NULL OR i.live_status NOT IN ('dead', 'migrated'))
+        AND i.ai_enriched_at IS NULL
+        AND (i.category IS NULL OR i.description IS NULL)
+        ${COUNTRIES ? sql`AND UPPER(i.country) = ANY(${COUNTRIES})` : sql``}`;
+    // Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
+    // stores bare (category/email near 0% on this week's stores), so newest first (discovered_at DESC).
+    // The due stores are found on store_work (published, live, never AI-read: ~100k rows), and only those
+    // are read from imported_stores, by primary key. Walking imported_stores' own queue index instead
+    // meant stepping over ~295k published-but-dead rows at its newest end on every pick (2026-12-08),
+    // a cost that grows with every store that dies. The full rule is re-checked on imported_stores.
+    const rows = await workReady(sql)
+      ? await sql`
+        SELECT ${COLS} FROM store_work w JOIN imported_stores i ON i.domain = w.domain
+        WHERE w.published AND w.live AND w.ai_at IS NULL
+          ${COUNTRIES ? sql`AND w.country = ANY(${COUNTRIES})` : sql``}
+          AND ${DUE}
+        ORDER BY w.discovered_at DESC NULLS LAST
+        ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`
+      : await sql`SELECT ${COLS} FROM imported_stores i WHERE ${DUE}
+        ORDER BY i.discovered_at DESC NULLS LAST ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
 
     if (!rows.length) { console.log("Nothing to enrich — all live stores already have category + description."); return; }
     console.log(`Enriching ${rows.length} store(s)${DRY ? " [DRY]" : ""} at concurrency ${CONCURRENCY}…\n`);

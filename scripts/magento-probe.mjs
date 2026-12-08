@@ -17,6 +17,7 @@
  *    node --env-file=.env.local scripts/magento-probe.mjs [--limit 400] [--concurrency 6] [--dry-run]
  */
 import postgres from "postgres";
+import { workReady } from "./lib/work-ready.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const LIMIT = parseInt(arg("--limit", "400"), 10);
@@ -81,13 +82,19 @@ async function probe(domain) {
 async function main() {
   const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: Math.min(CONC + 1, 6), idle_timeout: 20 });
   try {
-    const rows = await sql`
-      SELECT domain FROM imported_stores
-      WHERE lower(platform) = 'magento'
-        AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
-        AND (payments_checked_at IS NULL OR payments_checked_at < now() - interval '30 days')
-      ORDER BY estimated_monthly_sales DESC NULLS LAST
-      LIMIT ${LIMIT}`;
+    // The due Magento stores are found on store_work (the slim per-store table) and only those rows are
+    // read from imported_stores, by primary key, for the sales order — instead of a full scan of
+    // imported_stores for one platform. The rule is re-checked on imported_stores, so the pick is the same.
+    const due = sql`lower(i.platform) = 'magento'
+        AND (i.live_status IS NULL OR i.live_status NOT IN ('dead','migrated'))
+        AND (i.payments_checked_at IS NULL OR i.payments_checked_at < now() - interval '30 days')`;
+    const rows = await workReady(sql)
+      ? await sql`
+        SELECT i.domain FROM store_work w JOIN imported_stores i ON i.domain = w.domain
+        WHERE w.platform = 'magento' AND w.live AND (w.pay_at IS NULL OR w.pay_at < now() - interval '30 days') AND ${due}
+        ORDER BY i.estimated_monthly_sales DESC NULLS LAST
+        LIMIT ${LIMIT}`
+      : await sql`SELECT i.domain FROM imported_stores i WHERE ${due} ORDER BY i.estimated_monthly_sales DESC NULLS LAST LIMIT ${LIMIT}`;
     console.log(`magento-probe: ${rows.length} Magento stores (conc ${CONC})${DRY ? " [DRY]" : ""}`);
 
     let confirmed = 0, mismatch = 0, withPay = 0, apiOpen = 0;
