@@ -51,16 +51,20 @@ FLOOR=500                                    # stop draining a scope once it's w
 # the whole published slice per loop iteration (10.7% of the DB's total disk reads). LIMIT stops early.
 # It reads store_work (published, live, never AI-read) and only those rows of imported_stores, so it
 # no longer steps over the ~295k published-but-dead rows that sat at the head of the old scan.
+# The store_work rows are collected FIRST (a MATERIALIZED CTE, ~10k rows), then looked up by key. As a
+# plain join the planner drove it from imported_stores, which is fine while 501 matches turn up early
+# but timed out (120s, read as -1 = "not drained") once the backlog fell below 501 (2026-12-09): the
+# loop then never stopped. The CTE form takes ~4s global and <1s focus whatever the backlog.
 # arg1="focus" scopes to FOCUS countries; else global.
 remaining() {
   local scope="$1"
   FOCUS="$FOCUS" SCOPE="$scope" PROBE=$(( FLOOR + 1 )) node --env-file=.env.local -e "
     import('postgres').then(({default:p})=>{const s=p(process.env.DATABASE_URL,{prepare:false,max:1});
-    const base=\"from store_work w join imported_stores i on i.domain=w.domain where w.published and w.live and w.ai_at is null and i.published and i.ai_enriched_at is null and (i.live_status is null or i.live_status not in ('dead','migrated')) and (i.category is null or i.description is null)\";
+    const base=\"from w join imported_stores i on i.domain=w.domain where i.published and i.ai_enriched_at is null and (i.live_status is null or i.live_status not in ('dead','migrated')) and (i.category is null or i.description is null)\";
     const lim=' limit '+Number(process.env.PROBE);
-    const q = process.env.SCOPE==='focus'
-      ? s.unsafe('select count(*)::int n from (select 1 '+base+' and w.country=any(string_to_array(\$1,\\',\\')) '+lim+') t',[process.env.FOCUS])
-      : s.unsafe('select count(*)::int n from (select 1 '+base+lim+') t');
+    const focus = process.env.SCOPE==='focus';
+    const cte='with w as materialized (select domain from store_work where published and live and ai_at is null'+(focus?' and country=any(string_to_array(\$1,\\',\\'))':'')+') ';
+    const q = s.unsafe(cte+'select count(*)::int n from (select 1 '+base+lim+') t', focus?[process.env.FOCUS]:[]);
     q.then(r=>{console.log(r[0].n);s.end()}).catch(()=>{console.log(-1);s.end()})})" 2>/dev/null
 }
 
