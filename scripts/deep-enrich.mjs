@@ -118,7 +118,23 @@ async function main() {
     // reading of ours; they are due now rather than at their 90-day rescan. They queue BEHIND stores
     // never scanned at all (the ORDER BY below), so they only use budget the new stores leave.
     const STACK_DUE = sql`LOWER(platform) = 'shopify' AND deep_enriched_at < '2026-12-03' AND app_signals IS NULL`;
+    // Skip stores another lane has seen closed SINCE their last scan, within 30 days: Shopify's
+    // /meta.json said frozen / not connected / off Shopify, the homepage answered 402/403/404/423, or
+    // the liveness check missed. Measured on 36,348 Africa Shopify scans (2026-12-10): 1,460 carried
+    // such a reading beforehand and 91% of them were unreachable, so each skip saves a fetch from the
+    // per-IP budget. They stay due: a newer good reading, or 30 days, lets them back in.
+    const SEEN_CLOSED = sql`(
+         (meta_live_result IN ('frozen_402','not_connected','dns_off_shopify')
+           AND meta_live_checked_at > now() - interval '30 days'
+           AND meta_live_checked_at > COALESCE(deep_enriched_at, '-infinity'))
+      OR (storefront_http IN (402, 403, 404, 423)
+           AND storefront_checked_at > now() - interval '30 days'
+           AND storefront_checked_at > COALESCE(deep_enriched_at, '-infinity'))
+      OR (live_miss > 0
+           AND live_checked_at > now() - interval '30 days'
+           AND live_checked_at > COALESCE(deep_enriched_at, '-infinity')))`;
     const whereCond = sql`published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
+      AND NOT COALESCE(${SEEN_CLOSED}, false)
       ${platFilter}
       AND UPPER(country) = ANY(${countries})
       AND (deep_enriched_at IS NULL OR deep_enriched_at < now() - (${REPROBE_DAYS} || ' days')::interval
