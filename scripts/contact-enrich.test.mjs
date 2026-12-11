@@ -60,3 +60,9 @@ test("an import on another company's domain never outranks the store's own addre
   assert.deepEqual(rank([["info@a.co.za", "role_generic", "/"], ["thandi@a.co.za", "named", "import"]], "a.co.za"),
     ["thandi@a.co.za", "info@a.co.za"]);
 });
+
+test("crawl reads Cloudflare-hidden and entity-encoded addresses", () => {
+  const cf = "5a35283e3f28291a363f283523373f2836333474393574203b";   // orders@leroymerlin.co.za
+  assert.deepEqual(emailsFrom(`<a data-cfemail="${cf}">[email&#160;protected]</a>`, "leroymerlin.co.za", true), ["orders@leroymerlin.co.za"]);
+  assert.deepEqual(emailsFrom("info&#64;shop.co.za", "shop.co.za", false), ["info@shop.co.za"]);
+});
