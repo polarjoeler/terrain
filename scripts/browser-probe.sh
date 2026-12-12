@@ -27,9 +27,18 @@ if [ -x "$PY" ] && "$PY" -c "import playwright" 2>/dev/null; then
   # gateways in JS, which a real browser reads). The no_variant bucket is mostly dead/frozen/
   # not-selling (~0% browser yield) — that's a churn/liveness job, not a browser one. Rotate the
   # 100-IP pool (one IP per store) so JS-checkout loads don't get a single IP blocked.
-  ( cd "$HOME/shopify-radar" && STORE_PROBE_PROXY_FILE="$HOME/shopify-radar/proxies.txt" \
-      "$PY" checkout_probe_browser.py --note no_gateways_found --limit 500 --concurrency 6 ) \
-    || echo "!! browser probe failed (continuing)"
+  # Scope to the focus markets' unpaid Shopify leads: the cache's no_gateways_found bucket is ~21k
+  # stores worldwide, only ~2k of them ZA/KE/NG leads. If the export fails, skip the pass rather
+  # than fall back to the whole worldwide bucket.
+  SCOPE="$(mktemp -t browser-probe-scope)"
+  if node --env-file=.env.local scripts/list-unpaid-shopify-leads.mjs ZA KE NG > "$SCOPE" && [ -s "$SCOPE" ]; then
+    ( cd "$HOME/shopify-radar" && STORE_PROBE_PROXY_FILE="$HOME/shopify-radar/proxies.txt" \
+        "$PY" checkout_probe_browser.py --domains "$SCOPE" --note no_gateways_found --limit 500 --concurrency 6 ) \
+      || echo "!! browser probe failed (continuing)"
+  else
+    echo "!! could not export the ZA/KE/NG scope list — skipping the browser pass"
+  fi
+  rm -f "$SCOPE"
   node --env-file=.env.local scripts/sync-checkout-payments.mjs || echo "!! checkout sync failed (continuing)"
 else
   echo "playwright not installed ($PY) — run: $PY -m pip install playwright && $PY -m playwright install chromium"
