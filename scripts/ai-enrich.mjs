@@ -104,7 +104,7 @@ async function gather(domain) {
       || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)/i)?.[1]
       || "").trim().slice(0, 300);
     socials = extractSocials(html);
-    email = homepageEmail(html, domain);   // own-domain only; `domain` keeps a marketplace path
+    email = homepageEmail(html, domain);   // own domain, else brand-named freemail; `domain` keeps a marketplace path
   }
   return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, email, html };
 }

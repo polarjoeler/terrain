@@ -41,6 +41,7 @@
  * contact_text means a better extractor (or a better local model) can be re-run for free later.
  */
 import postgres from "postgres";
+import { revealEmails } from "./lib/email-reveal.mjs";
 import { pathToFileURL } from "node:url";
 import os from "node:os";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
@@ -313,6 +314,7 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/g;
 /** Every acceptable address on this page, in document order, with a mailto: bonus.
  *  `curated` = this page is a contact/about/policy page, where a freemail address is trustworthy. */
 function emailsFrom(html, domain, curated) {
+  html = revealEmails(html);   // Cloudflare-hidden and entity-encoded addresses, as plain text
   const out = [];
   const seen = new Set();
   const push = (raw) => {
