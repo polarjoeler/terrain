@@ -66,3 +66,28 @@ test("crawl reads Cloudflare-hidden and entity-encoded addresses", () => {
   assert.deepEqual(emailsFrom(`<a data-cfemail="${cf}">[email&#160;protected]</a>`, "leroymerlin.co.za", true), ["orders@leroymerlin.co.za"]);
   assert.deepEqual(emailsFrom("info&#64;shop.co.za", "shop.co.za", false), ["info@shop.co.za"]);
 });
+
+test("crawl: a mailto href is read for the address in it, never saved whole", () => {
+  // Every href below was found saved as a store's contact email.
+  const page = (href) => `<a href="mailto:${href}">Email us</a>`;
+  for (const href of ["mailto:info@pourd.co.za", "http://info@pourd.co.za", "https://info@pourd.co.za",
+    ":info@pourd.co.za", "malito:info@pourd.co.za", "%20info@pourd.co.za", "info@pourd.co.za%20%20", "%info@pourd.co.za"]) {
+    assert.deepEqual(emailsFrom(page(href), "pourd.co.za", true), ["info@pourd.co.za"], href);
+  }
+  assert.deepEqual(emailsFrom(page("Email%20Us:%20shopowner@gmail.com"), "shop.co.za", true), ["shopowner@gmail.com"]);
+});
+
+test("crawl: a broken %-sequence in a mailto no longer throws", () => {
+  assert.deepEqual(emailsFrom('<a href="mailto:%E0%A4%A">x</a> sales@shop.co.za', "shop.co.za", false), ["sales@shop.co.za"]);
+});
+
+test("crawl: masked and junk-shaped values are not addresses", () => {
+  assert.deepEqual(emailsFrom('<a href="mailto:sa***@****ia.com">x</a> js(@)shop.co.za', "shop.co.za", true), []);
+});
+
+test("a role word on a big freemail host is filler, not the merchant", () => {
+  const html = '<a href="mailto:mailto:admin@gmail.com">x</a> hello@nicethings.co.za';
+  assert.deepEqual(emailsFrom(html, "nicethings.co.za", true), ["hello@nicethings.co.za"]);
+  assert.equal(importedEmail("info@gmail.com", "nerdtech.co.za"), null);
+  assert.equal(importedEmail("spicesbio1@gmail.com", "spicesbio.com"), "spicesbio1@gmail.com");
+});

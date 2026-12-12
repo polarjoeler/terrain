@@ -158,6 +158,10 @@ const THIRD_PARTY_HOST = new Set([
 
 // email.com and email.de are real freemail hosts that themes also use for "your email here", so only
 // the placeholder names seen on them are dropped: autodunerentals@email.com is a merchant.
+// A bare role word on a big freemail host is one global mailbox (info@gmail.com), never the merchant's:
+// themes and contact forms print it as filler, and it tied with the store's own address in ranking.
+const FREEMAIL_FILLER = /^(info|admin|sales|contact|hello|support|email|mail|office|enquiries|orders|shop|store|test|user)@(gmail|yahoo|hotmail|outlook)\.com$/;
+
 const EMAIL_COM_PLACEHOLDER = /^(john|jane|you|your|yours|ur|hi|tu|ton|votre|prenom|recipient|info|contact|veda|chantillon)@email\.(com|de)$/;
 
 const emailHost = (e) => { const m = /@([a-z0-9.-]+\.[a-z]{2,})/i.exec(e || ""); return m ? m[1].toLowerCase() : null; };
@@ -183,7 +187,7 @@ function importedEmail(raw, storeDomain) {
   // Stricter than the crawl's shape check: a stored value can be a masked address (sa***@****.com), a
   // display name or a whole `mailto:` href, and none of those characters belong in a real one.
   if (!/^[^@\s<>"\\:;,()*]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(e) || EMAIL_JUNK.test(e) || ASSET_TLD.test(e)) return null;
-  if (e.startsWith("abuse@")) return null;   // a host's complaints desk: Ecwid prints abuse@company.site on free sites
+  if (e.startsWith("abuse@") || FREEMAIL_FILLER.test(e)) return null;   // a host's complaints desk: Ecwid prints abuse@company.site on free sites
   if (PLACEHOLDER_LOCAL.has(e.split("@")[0].replace(/[^a-z-]/g, ""))) return null;
   const host = emailHost(e);
   if (sameOrg(host, clean(storeDomain))) return pathHosted(storeDomain) ? null : e;
@@ -318,9 +322,11 @@ function emailsFrom(html, domain, curated) {
   const out = [];
   const seen = new Set();
   const push = (raw) => {
-    const e = raw.trim().toLowerCase().replace(/[.,;:)\]}'"]+$/, "");
-    if (seen.has(e) || !/^[^@\s]+@[^@\s]+\.[a-z]{2,24}$/.test(e)) return;
-    if (EMAIL_JUNK.test(e)) return;
+    const e = raw.trim().toLowerCase().replace(/[.,;:)\]}'"]+$/, "")
+      .replace(/^(%[0-9a-f]{2})+/, "").replace(/^[%._+-]+/, "");   // body text sees "%20info@…" in hrefs
+    // Same shape rule as importedEmail(): no scheme, markup or masking characters in a real address.
+    if (seen.has(e) || !/^[^@\s<>"\\:;,()*]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(e)) return;
+    if (EMAIL_JUNK.test(e) || FREEMAIL_FILLER.test(e)) return;
     if (PLACEHOLDER_LOCAL.has(e.split("@")[0].replace(/[^a-z-]/g, ""))) return;
     // Themes emit JSON-escaped markup, so an address scraped out of inline JSON can arrive with a
     // \u003e / \u0026 fragment welded to its local part (u003esupport@…). That is a mangled
@@ -335,7 +341,14 @@ function emailsFrom(html, domain, curated) {
     out.push(e);
   };
   // mailto: links first — an address someone deliberately linked beats one found in body copy.
-  for (const m of html.matchAll(/mailto:([^"'?&<>\s]+)/gi)) push(decodeURIComponent(m[1]));
+  // Read the address OUT of the href: merchants write mailto:mailto:x@…, mailto:http://x@…,
+  // mailto::x@… and mailto:%20x@…, and the whole capture used to be saved as the address. A bad
+  // %-sequence threw and failed the store's crawl; it now leaves the text as it is.
+  for (const m of html.matchAll(/mailto:([^"'?&<>\s]+)/gi)) {
+    let href = m[1];
+    try { href = decodeURIComponent(href); } catch { /* keep the raw text */ }
+    for (const a of href.match(EMAIL_RE) ?? []) push(a);
+  }
   for (const m of html.matchAll(EMAIL_RE)) push(m[0]);
   return out;
 }
