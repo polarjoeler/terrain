@@ -168,6 +168,8 @@ export function fetchText(url, opts = {}) {
             contentType: String(res.headers["content-type"] ?? ""),
             // Shopify's own stamp ("Shopify", or "Shopify, Oxygen, Hydrogen" for a headless store).
             poweredBy: String(res.headers["powered-by"] ?? ""),
+            // The file's own timestamp, for asset dating (other-cms-date.mjs HEADs images for it).
+            lastModified: String(res.headers["last-modified"] ?? ""),
             // A NUL is never meaningful in a text body — it means binary or UTF-16 served as
             // text/html, or a truncated template. Postgres rejects \u0000 in BOTH text and jsonb,
             // and the error aborts the whole statement, so one stray byte in banked page text costs

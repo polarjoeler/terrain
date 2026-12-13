@@ -15,8 +15,10 @@ const fmtMonth = (v: string | null) => (v ? new Date(v).toLocaleDateString("en-G
 // Launch dates from StoreLeads are month-precision (stored as first-of-month), so show
 // "Dec 2016" not "1 Dec 2016" — don't imply a day we don't actually have. Own-sourced
 // (earliest_product) dates are day-precise and shown in full.
+// Month-only where the source is approximate: StoreLeads' created month, and asset_lastmod (the
+// oldest image's Last-Modified, a "built by" date that can only err late).
 const fmtLaunch = (v: string | null, source: string | null) =>
-  source === "storeleads_created" ? fmtMonth(v) : fmtDate(v);
+  source === "storeleads_created" ? fmtMonth(v) : source === "asset_lastmod" && v ? `by ${fmtMonth(v)}` : fmtDate(v);
 const chips = (v: string | null) => (v ? v.split(";").map((x) => x.trim()).filter(Boolean) : []);
 
 // Choose which email to display. Once contact-enrich has visited a store, `contact_email` IS the
