@@ -1,11 +1,12 @@
 "use server";
 
-import { currentUser } from "@/lib/auth";
+import { currentUser, isAdmin } from "@/lib/auth";
 import { getAccount, updateProfile, updateWorkspace, inviteMember, cancelInvite } from "@/lib/account";
 import { getSubscriber, upsertSubscriber } from "@/lib/subscriptions";
 import { normaliseSeats, setSeatQuantity } from "@/lib/stripe";
 import { planOf } from "@/lib/plans";
 import { seatRoster } from "@/lib/seats";
+import { apiEntitlement, createApiKey, revokeApiKey, type ApiKeyInfo } from "@/lib/api-keys";
 
 type Result = { ok: true } | { ok: false; error: string };
 
@@ -98,5 +99,33 @@ export async function setSeatsAction(extraSeats: number): Promise<Result> {
   } catch (e) {
     console.error(`[terrain] seat change failed for ${email}:`, e);
     return { ok: false, error: e instanceof Error ? e.message : "Couldn't update seats — please try again." };
+  }
+}
+
+/** Make an API key. Re-checks the entitlement server-side — the panel hiding the button is not the
+ *  gate. Returns the full key exactly once; it is never retrievable again. */
+export async function createApiKeyAction(name: string): Promise<{ ok: true; key: string; info: ApiKeyInfo } | { ok: false; error: string }> {
+  const email = await currentUser();
+  if (!email) return { ok: false, error: "Please sign in again." };
+  const sub = await getSubscriber(email).catch(() => null);
+  const ent = apiEntitlement(sub, isAdmin(email));
+  if (!ent.allowed) return { ok: false, error: ent.reason };
+  try {
+    const { key, info } = await createApiKey(email, name);
+    return { ok: true, key, info };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Couldn't create the key — please try again." };
+  }
+}
+
+/** Revoke one of your own keys. Deliberately NOT entitlement-gated: someone who lost Partner must
+ *  still be able to kill a key they've leaked. */
+export async function revokeApiKeyAction(id: string): Promise<Result> {
+  const email = await currentUser();
+  if (!email) return { ok: false, error: "Please sign in again." };
+  try {
+    return (await revokeApiKey(email, id)) ? { ok: true } : { ok: false, error: "That key was already revoked." };
+  } catch {
+    return { ok: false, error: "Couldn't revoke — please try again." };
   }
 }

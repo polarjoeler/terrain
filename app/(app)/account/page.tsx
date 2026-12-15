@@ -1,8 +1,10 @@
-import { currentUser } from "@/lib/auth";
+import { currentUser, isAdmin } from "@/lib/auth";
 import { redirect } from "next/navigation";
 import { getAccount, listMembers, listInvites } from "@/lib/account";
 import { getSubscriber, orgSeats, usageFor } from "@/lib/subscriptions";
 import { AccountSettings } from "./account-settings";
+import { ApiKeysPanel } from "./api-keys-panel";
+import { apiEntitlement, listApiKeys } from "@/lib/api-keys";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Terrain — Account & workspace" };
@@ -42,5 +44,20 @@ export default async function AccountPage() {
     viaSeat: sub?.viaSeat ?? null,
   };
 
-  return <AccountSettings account={account} members={members} invites={invites} plan={plan} seats={seats} />;
+  // API keys: Partner-only (plans.ts `api`). Existing keys are still listed for anyone who has them,
+  // so a seat that dropped off Partner can see and revoke what it left behind.
+  const apiEnt = apiEntitlement(sub, isAdmin(email));
+  const apiKeys = await listApiKeys(email).catch(() => []);
+  const api = apiEnt.allowed
+    ? { allowed: true as const, keys: apiKeys }
+    : { allowed: false as const, reason: apiEnt.reason, upgrade: apiEnt.upgrade, keys: apiKeys };
+
+  return (
+    <>
+      <AccountSettings account={account} members={members} invites={invites} plan={plan} seats={seats} />
+      <div className="mx-auto mt-5 max-w-3xl">
+        <ApiKeysPanel api={api} />
+      </div>
+    </>
+  );
 }
