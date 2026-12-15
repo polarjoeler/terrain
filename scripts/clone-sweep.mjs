@@ -1,6 +1,6 @@
 /** Clone sweep — which ZA/KE/NG stores host another store's catalogue.
  *
- *  Reads every store_catalog_fp row once (DB-light: one cursor scan), builds an in-memory inverted
+ *  Reads every store_catalog_fp row (from the local copy kept by lib/fp-cache.mjs), builds an in-memory inverted
  *  index of image and SKU hashes, and scores each pair that shares enough of them with the Brand
  *  Audit weights (lib/radar/catalog.ts: image 34 / sku 26 / handle 22 / title 18, ×(1+0.15·price
  *  mirror), containment vs the smaller catalogue). Results upsert into catalog_matches, keeping
@@ -32,6 +32,7 @@
 import fs from "node:fs";
 import postgres from "postgres";
 import { scorePair, siteOf as site } from "./lib/catalog-fp.mjs";
+import { loadFingerprints } from "./lib/fp-cache.mjs";
 import { lookalikeSignal } from "../lib/radar/clone-score.mjs";
 
 const DRY = process.argv.includes("--dry-run");
@@ -58,19 +59,22 @@ async function main() {
     await sql`SET statement_timeout = '120s'`;
     const t0 = Date.now();
     const S = [];
-    const toI32 = (a) => Int32Array.from(a ?? []);
-    for await (const batch of sql`
-        SELECT f.domain, f.n_products, f.img, f.sku, f.handle, f.title, f.price,
-               coalesce(f.earliest_product, s.first_product_at::date, s.launched_at::date) AS born,
-               s.name, m.group_id
-        FROM store_catalog_fp f
-        LEFT JOIN imported_stores s ON s.domain = f.domain
-        LEFT JOIN store_group_members m ON m.domain = f.domain
-        WHERE f.n_products > 0`.cursor(500)) {
-      for (const r of batch) S.push({
-        domain: r.domain, name: r.name, n: r.n_products, born: r.born, group: r.group_id,
-        img: toI32(r.img), sku: toI32(r.sku), handle: toI32(r.handle), title: toI32(r.title), price: toI32(r.price),
-      });
+    // Fingerprints come from the local copy (scripts/lib/fp-cache.mjs): the full-table read this
+    // used to do timed out on every run from 2026-11-30. Names, launch dates and store groups are
+    // narrow, so they are read here in pages and joined in memory.
+    for (const r of await loadFingerprints({ log: console.log })) S.push({
+      domain: r.domain, name: null, n: r.n_products, born: r.earliest_product, group: null,
+      img: r.img, sku: r.sku, handle: r.handle, title: r.title, price: r.price,
+    });
+    const byDomain = new Map(S.map((s) => [s.domain, s]));
+    const doms = [...byDomain.keys()];
+    for (let i = 0; i < doms.length; i += 500) {
+      const rows = await sql`SELECT domain, name, coalesce(first_product_at::date, launched_at::date) AS born
+        FROM imported_stores WHERE domain = ANY(${doms.slice(i, i + 500)})`;
+      for (const r of rows) { const s = byDomain.get(r.domain); s.name = r.name; s.born ??= r.born; }
+    }
+    for (const r of await sql`SELECT domain, group_id FROM store_group_members`) {
+      const s = byDomain.get(r.domain); if (s) s.group = r.group_id;
     }
     // One row per site (www/apex twins and shop./checkout. subdomains are the same shop): keep the bigger catalogue.
     const bySite = new Map();
