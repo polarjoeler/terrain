@@ -69,10 +69,17 @@ async function main() {
     const byDomain = new Map(S.map((s) => [s.domain, s]));
     const doms = [...byDomain.keys()];
     for (let i = 0; i < doms.length; i += 500) {
-      const rows = await sql`SELECT domain, name, coalesce(first_product_at::date, launched_at::date) AS born
+      const rows = await sql`SELECT domain, name, coalesce(first_product_at::date, launched_at::date) AS born,
+          activity_tier = 'not_a_store' AS hidden
         FROM imported_stores WHERE domain = ANY(${doms.slice(i, i + 500)})`;
-      for (const r of rows) { const s = byDomain.get(r.domain); s.name = r.name; s.born ??= r.born; }
+      for (const r of rows) { const s = byDomain.get(r.domain); s.name = r.name; s.born ??= r.born; s.hidden = r.hidden; }
     }
+    // A not_a_store row is never a clone or an original: account./mail. hosts and the spare domains
+    // fold-redirect-aliases.mjs found forwarding to a shop we list serve that shop's own catalogue,
+    // so they would score as a 100% copy of it.
+    const kept = S.filter((s) => !s.hidden);
+    if (kept.length < S.length) console.log(`Skipped ${S.length - kept.length} fingerprints of not_a_store rows (aliases, account./mail. hosts)`);
+    S.length = 0; S.push(...kept);
     for (const r of await sql`SELECT domain, group_id FROM store_group_members`) {
       const s = byDomain.get(r.domain); if (s) s.group = r.group_id;
     }
