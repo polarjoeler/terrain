@@ -44,6 +44,12 @@ export type Plan = {
    *  push would draw from. Metering alone wasn't the right gate: a $69 Leads seat could spend its
    *  500 rows straight into a third-party sender every month. */
   integrations: boolean;
+  /** Programmatic access: API keys, the REST API (/api/v1) and the MCP server (/api/mcp).
+   *
+   *  Partner-only, decided 2026-12-15. Same reasoning as `integrations`: an API key is a bulk pipe
+   *  into code and AI assistants we don't control, so it belongs on the tier whose buyer builds on
+   *  the data — and the tier that already sees every platform. */
+  api: boolean;
 };
 
 export const PLANS: Record<PlanKey, Plan> = {
@@ -55,6 +61,7 @@ export const PLANS: Record<PlanKey, Plan> = {
     seats: 1, extraSeatUsd: 30,
     reportTiers: [],
     integrations: false,
+    api: false,
   },
   intelligence: {
     key: "intelligence", label: "Intelligence",
@@ -64,6 +71,7 @@ export const PLANS: Record<PlanKey, Plan> = {
     seats: 2, extraSeatUsd: 30,
     reportTiers: ["core", "team"],
     integrations: false,
+    api: false,
   },
   partner: {
     key: "partner", label: "Partner",
@@ -78,6 +86,7 @@ export const PLANS: Record<PlanKey, Plan> = {
     seats: 3, extraSeatUsd: 30,
     reportTiers: ["core", "team", "pro"],    // 'pro' = the provider-specific reports
     integrations: true,
+    api: true,
   },
 };
 
@@ -160,6 +169,12 @@ export const hasIntegrations = (raw: string | null | undefined): boolean => plan
  *  never restated in a page. */
 export const minPlanForIntegrations = (): Plan =>
   PLANS[PLAN_ORDER.find((k) => PLANS[k].integrations) ?? "partner"];
+
+/** May this plan use API keys / the API / MCP? */
+export const hasApi = (raw: string | null | undefined): boolean => planOf(raw).api;
+
+/** Cheapest plan with API access — for upgrade copy, so the tier and price are never restated. */
+export const minPlanForApi = (): Plan => PLANS[PLAN_ORDER.find((k) => PLANS[k].api) ?? "partner"];
 
 /** Cheapest plan that unlocks a report tier — for "upgrade to X to see this" copy. */
 export function minPlanFor(tier: ReportTier): Plan {
