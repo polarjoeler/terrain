@@ -43,7 +43,7 @@ const VISIBLE_MARKETS = [
  *  contact_checked_at), contact_email is the best of every address found across its contact
  *  surface — the imported `email` among them — so it wins. Before that pass reaches a store the
  *  imported address is all we can trust. Mirrors bestEmail() in the lead drawer; keep them in step. */
-const bestEmailSql = "CASE WHEN contact_checked_at IS NOT NULL THEN COALESCE(contact_email, email) ELSE email END";
+export const bestEmailSql = "CASE WHEN contact_checked_at IS NOT NULL THEN COALESCE(contact_email, email) ELSE email END";
 /** Contact types that reach a human rather than a queue — what "has a named contact" means. */
 const REACHABLE_TYPES = ["named", "role_targeted"] as const;
 /** ...and it has to be able to receive mail. contact_mx_ok is FALSE only when the address's domain
@@ -195,7 +195,7 @@ const GROUP_JOIN = groupJoin("imported_stores");
  * nt_reason), kept in step by triggers on all three tables. Because the names match, buildWhere and
  * aggColumns run on either table; only the FROM changes. The row page and the export stay on
  * imported_stores (they need display columns, and they are index-cheap). */
-type Src = "imported_stores" | "store_browse";
+export type Src = "imported_stores" | "store_browse";
 let _slim: { at: number; ok: boolean } | null = null;
 /** True once store_browse exists and its backfill has finished (no 'store-browse.backfill' marker). */
 export async function slimReady(): Promise<boolean> {
@@ -216,7 +216,7 @@ const d = (iso: string | null) => (iso ? new Date(iso).toISOString().slice(0, 10
 // primary-key lookup per row for the facets, EXISTS for the filters (PK, the GIN index on tools, the
 // btree on email_provider) — never a scan of store_dns, which covers every published store worldwide.
 // Until a table exists the browse leaves it out, so deploying before the migration can't break a page.
-type SideTables = { dns: boolean; nt: boolean };
+export type SideTables = { dns: boolean; nt: boolean };
 const NO_SIDE: SideTables = { dns: false, nt: false };
 let _side: { at: number; v: SideTables } | null = null;
 export async function sideTables(): Promise<SideTables> {
@@ -386,7 +386,7 @@ async function universeCount(): Promise<number> {
 // aggregate per filter: "Load more", a re-sort, and repeat visits then pay only the rows query, and a
 // burst of identical requests collapses onto one scan. Process-local + short TTL (serve-stale is fine
 // for facet counts); the universe count has its own cache above.
-type AggParsed = {
+export type AggParsed = {
   total: number;
   stats: BrowseStats;
   facets: BrowseResult["facets"];
@@ -781,6 +781,25 @@ export function aggregateQuery(sql: ReturnType<typeof db>, f: BrowseFilters, sid
               '7',   count(*) FILTER (WHERE discovered_at >= CURRENT_DATE - 7),
               '30',  count(*) FILTER (WHERE discovered_at >= CURRENT_DATE - 30),
               '365', count(*) FILTER (WHERE discovered_at >= CURRENT_DATE - 365)) FROM f) AS r_discovered`;
+}
+
+/** Count only, for one filter — the API's /stores/count. Never the facet aggregate: a plain count(*)
+ *  over the same WHERE, which the caller runs inside its own statement timeout. */
+export function countQuery(sql: ReturnType<typeof db>, f: BrowseFilters, side: SideTables, src: Src) {
+  return sql<{ n: number }[]>`SELECT count(*)::int AS n FROM ${sql(src)} WHERE ${buildWhere(f, side, src)}`;
+}
+
+/** The aggregate for a filter ONLY if it is already known — the in-process cache, the hourly summary
+ *  table, or browse_cache — and null otherwise. Never runs the live scan, so the API can answer
+ *  counts and filter values from it without ever starting a 3–40s aggregate on a customer request. */
+export async function cachedAggregate(f: BrowseFilters): Promise<AggParsed | null> {
+  const key = aggKey(f);
+  const mem = _aggCache.get(key);
+  if (mem && Date.now() - mem.at < AGG_TTL_MS) return mem.v;
+  const wantApps = f.platform?.some((p) => p.toLowerCase() === "shopify") ?? false;
+  const A = (await rollupAgg(f, wantApps)) ?? (await dbAggGet(db(), key));
+  if (A) _aggCache.set(key, { at: Date.now(), v: A });
+  return A;
 }
 
 /** The row page's domain pick on the slim table: the same WHERE and ORDER as the full row query. */
