@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.tembo.ollama</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/ollama</string>
+		<string>serve</string>
+	</array>
+	<!-- REX. The local model server ai-enrich (qwen2.5:3b) and contact-enrich call.
+	     Default settings gave ONE request slot with a 32K context, so ai-enrich's parallel fetchers
+	     queued behind a single model call (~1 of 18 cores busy). ai-enrich's prompt is <1K tokens,
+	     so 8 slots × 4K context uses the same KV memory as 1 × 32K. Measured on Rex 2026-11-30 with
+	     48 realistic requests: 1 slot 2.8/s, 8 slots 7.6/s. -->
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>OLLAMA_NUM_PARALLEL</key><string>8</string>
+		<key>OLLAMA_CONTEXT_LENGTH</key><string>4096</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/tmp/ollama.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/ollama.err.log</string>
+</dict>
+</plist>

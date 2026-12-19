@@ -18,6 +18,7 @@
  *   node --env-file=.env.local scripts/store-work.mjs --backfill         # copy existing rows in batches (resumable, safe while live)
  *   node --env-file=.env.local scripts/store-work.mjs --sync-priority    # copy changed score/market_rank from store_priority
  *   node --env-file=.env.local scripts/store-work.mjs --verify [N]       # compare N random rows against imported_stores
+ *   node --env-file=.env.local scripts/store-work.mjs --queue-indexes  # the small lane indexes below (prod schema change; ask first)
  *   node --env-file=.env.local scripts/store-work.mjs --status
  */
 import postgres from "postgres";
@@ -116,6 +117,19 @@ export const MIGRATE = [
   `CREATE INDEX IF NOT EXISTS store_work_created ON store_work (created_at DESC)`,
 ];
 
+// Lane indexes added after the first migration. Each is partial on exactly its lane's due rows, so it
+// stays a few MB however large the table grows, and the lane's pick reads it instead of all of
+// store_work. Built CONCURRENTLY (no write lock: store_work is written by the imported_stores trigger,
+// so a plain CREATE INDEX would stall every store write while it builds). The lanes work without them.
+//   ai-enrich (scripts/ai-enrich.mjs, ai-enrich-cron.sh): published, live, never AI-read — newest first (~100k rows)
+//   magento-probe / wix-probe: live Magento and Wix stores by last payment check (~100k rows)
+export const QUEUE_INDEXES = [
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS store_work_ai ON store_work (discovered_at DESC NULLS LAST)
+     WHERE published AND live AND ai_at IS NULL`,
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS store_work_cms ON store_work (platform, pay_at NULLS FIRST)
+     WHERE live AND platform IN ('magento', 'wix')`,
+];
+
 // DATABASE_URL is the transaction pooler (:6543), where a bare SET only lasts one statement. So every
 // timeout is SET LOCAL inside the transaction that needs it.
 const inTx = (sql, fn, stmt = "10min", lock = "3s") => sql.begin(async (tx) => {
@@ -146,6 +160,17 @@ async function main() {
         ON CONFLICT (key) DO NOTHING`;
       for (const q of MIGRATE) { await ddl(sql, q); console.log("ok:", q.trim().split("\n")[0].slice(0, 90)); }
       console.log("store_work ready — trigger live. Next: --backfill, then --sync-priority.");
+      return;
+    }
+    if (has("--queue-indexes")) {
+      if (!exists) { console.error("store_work missing — run --migrate first."); process.exit(1); }
+      // Not in a transaction: CREATE INDEX CONCURRENTLY can't run inside one. A failed build leaves an
+      // INVALID index behind; drop it (DROP INDEX CONCURRENTLY <name>) and run this again.
+      for (const q of QUEUE_INDEXES) {
+        const t = Date.now();
+        await sql.unsafe(q);
+        console.log(`ok (${Math.round((Date.now() - t) / 1000)}s):`, q.trim().split("\n")[0].slice(0, 90));
+      }
       return;
     }
     if (!exists) {

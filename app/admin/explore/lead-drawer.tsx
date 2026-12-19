@@ -1,21 +1,24 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { marketLabel, marketFlag } from "@/lib/markets";
 import type { LeadDetail } from "@/lib/lead-detail";
 import { normalizeTechStack } from "@/lib/tech-stack";
 import { isOpenSource } from "@/lib/platforms";
+import { socialUrl, socialLabel } from "@/lib/social";
 import { NOT_TRADING, dnsStackTools, emailProviderLabel } from "@/lib/store-signals";
 import { REVENUE_BANDS, bandMidpointLocal, bandDisplay, revenueBand, floorBand, toUsd, type RevenueBand } from "@/lib/fx";
-import { updateStore, type StorePatch } from "./store-edit-action";
+import { updateStore, unlockStoreField, type StorePatch } from "./store-edit-action";
 
 const fmtDate = (v: string | null) => (v ? new Date(v).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : null);
 const fmtMonth = (v: string | null) => (v ? new Date(v).toLocaleDateString("en-GB", { month: "short", year: "numeric", timeZone: "UTC" }) : null);
 // Launch dates from StoreLeads are month-precision (stored as first-of-month), so show
 // "Dec 2016" not "1 Dec 2016" — don't imply a day we don't actually have. Own-sourced
 // (earliest_product) dates are day-precise and shown in full.
+// Month-only where the source is approximate: StoreLeads' created month, and asset_lastmod (the
+// oldest image's Last-Modified, a "built by" date that can only err late).
 const fmtLaunch = (v: string | null, source: string | null) =>
-  source === "storeleads_created" ? fmtMonth(v) : fmtDate(v);
+  source === "storeleads_created" ? fmtMonth(v) : source === "asset_lastmod" && v ? `by ${fmtMonth(v)}` : fmtDate(v);
 const chips = (v: string | null) => (v ? v.split(";").map((x) => x.trim()).filter(Boolean) : []);
 
 // Choose which email to display. Once contact-enrich has visited a store, `contact_email` IS the
@@ -191,22 +194,64 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
   // Text fields, keyed by the imported_stores column they write (see StorePatch). Every one of them
   // must be in getLeadDetail's SELECT, or the form opens blank and saving wipes the stored value.
   type TextKey = "name" | "country" | "platform" | "category" | "city" | "contact_name" | "contact_role" | "contact_email"
-    | "contact_phone" | "whatsapp" | "contact_form_url" | "linkedin" | "instagram" | "facebook" | "tiktok";
+    | "contact_phone" | "whatsapp" | "contact_form_url" | "linkedin" | "instagram" | "facebook" | "tiktok"
+    | "payments" | "shipping_providers" | "technologies" | "plugins" | "apps" | "theme" | "currency" | "product_count" | "launched_at";
   const TEXT_KEYS: TextKey[] = ["name", "country", "platform", "category", "city", "contact_name", "contact_role", "contact_email",
-    "contact_phone", "whatsapp", "contact_form_url", "linkedin", "instagram", "facebook", "tiktok"];
+    "contact_phone", "whatsapp", "contact_form_url", "linkedin", "instagram", "facebook", "tiktok",
+    "payments", "shipping_providers", "technologies", "plugins", "apps", "theme", "currency", "product_count", "launched_at"];
   const FORM_GROUPS: { title: string; fields: [TextKey | "revenue" | "tagsText", string, string?][] }[] = [
     { title: "Store", fields: [["name", "Name"], ["country", "Country (ISO2)", "ZA"], ["city", "City"], ["platform", "Platform", "Shopify"], ["category", "Category"], ["revenue", "Monthly sales (est.)", "in the store's currency"], ["tagsText", "Tags", "comma-separated"]] },
     { title: "Contact", fields: [["contact_name", "Name"], ["contact_role", "Role"], ["contact_email", "Email"], ["contact_phone", "Phone", "+27…"], ["whatsapp", "WhatsApp", "+27…"], ["contact_form_url", "Contact form URL"]] },
     { title: "Social", fields: [["linkedin", "LinkedIn", "URL"], ["instagram", "Instagram", "handle or URL"], ["facebook", "Facebook", "handle or URL"], ["tiktok", "TikTok", "handle or URL"]] },
+    // Crawler-owned: these stick only because saving locks them (lib/field-locks.ts).
+    { title: "Payments & tech", fields: [["payments", "Payments", "PayFast; Yoco"], ["shipping_providers", "Shipping", "The Courier Guy; Bob Go"],
+      ["technologies", "Technologies", "Klaviyo; Google Analytics"], ["plugins", "Plugins", "WordPress/Woo plugins"], ["apps", "Apps", "Shopify apps"],
+      ["theme", "Theme", "Dawn"], ["currency", "Currency", "ZAR"], ["product_count", "Products", "number"], ["launched_at", "Launched", "YYYY-MM-DD"]] },
   ];
+  // The column each form key writes, for the lock markers.
+  const colOf = (k: string) => (k === "revenue" ? "estimated_monthly_sales" : k);
+  const isLocked = (k: string) => Boolean(data?.locked_fields?.includes(colOf(k)));
+  const [unlocking, setUnlocking] = useState<string | null>(null);
+  async function unlock(k: string) {
+    if (!data) return;
+    setUnlocking(k); setSaveErr(null);
+    const res = await unlockStoreField(data.domain, colOf(k));
+    setUnlocking(null);
+    if ("error" in res) { setSaveErr(res.error); return; }
+    const fresh = await fetch(`/api/lead?domain=${encodeURIComponent(data.domain)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    setData(fresh && !fresh.error ? (fresh as LeadDetail) : { ...data, locked_fields: (data.locked_fields ?? []).filter((f) => f !== colOf(k)) });
+  }
+  const LockMark = ({ k }: { k: string }) => isLocked(k) ? (
+    <button type="button" onClick={() => unlock(k)} disabled={unlocking === k}
+      title="Set by hand, so the crawlers leave it alone. Click to hand it back to them."
+      className="shrink-0 rounded bg-lilac/15 px-1.5 py-0.5 text-[10px] text-lilac transition hover:bg-lilac/25 disabled:opacity-50">
+      {unlocking === k ? "unlocking…" : "locked · unlock"}
+    </button>
+  ) : null;
   type Form = Record<TextKey, string> & { published: boolean; plus: boolean; revenue: string; tagsText: string };
   const blankForm = (): Form => ({ ...(Object.fromEntries(TEXT_KEYS.map((k) => [k, ""])) as Record<TextKey, string>), published: false, plus: false, revenue: "", tagsText: "" });
   const [form, setForm] = useState<Form>(blankForm);
+  // Which store the open form was filled from. Clicking another row swaps `domain` (and `data`)
+  // but used to leave `editing` on with the PREVIOUS store's values in the form, so Save wrote
+  // store A's name/country/revenue onto store B (outdoorphoto.co.za got el-clan.com's, 2026-11-18).
+  const [formDomain, setFormDomain] = useState<string | null>(null);
+  const [formFor, setFormFor] = useState(domain);
+  if (formFor !== domain) {            // React's "reset state when a prop changes", done during render
+    setFormFor(domain);
+    setEditing(false); setForm(blankForm()); setFormDomain(null); setSaveErr(null);
+  }
+  const domainRef = useRef(domain);
+  useEffect(() => { domainRef.current = domain; }, [domain]);
 
   function beginEdit() {
     if (!data) return;
+    setFormDomain(data.domain);
     setForm({
-      ...(Object.fromEntries(TEXT_KEYS.map((k) => [k, (data[k] as string | null) ?? ""])) as Record<TextKey, string>),
+      ...(Object.fromEntries(TEXT_KEYS.map((k) => {
+        const v = data[k] as string | number | null;
+        // launched_at arrives as an ISO timestamp from the JSON API; the form edits the date part.
+        return [k, v == null ? "" : k === "launched_at" ? String(v).slice(0, 10) : String(v)];
+      })) as Record<TextKey, string>),
       published: Boolean(data.published), plus: Boolean(data.plus), revenue: data.estimated_monthly_sales ?? "",
       tagsText: (data.tags ?? []).join(", "),
     });
@@ -214,12 +259,18 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
   }
   async function save() {
     if (!data) return;
+    // Belt and braces: never write a form onto a store it wasn't opened for.
+    if (formDomain !== data.domain || domain !== data.domain) {
+      setSaveErr(`This form was opened for ${formDomain ?? "another store"}. Close it and click Edit again.`);
+      return;
+    }
     setSaving(true); setSaveErr(null);
     const tags = form.tagsText.split(",").map((t) => t.trim()).filter(Boolean);
     const text = Object.fromEntries(TEXT_KEYS.map((k) => [k, form[k].trim() || null])) as Record<TextKey, string | null>;
     const patch: StorePatch = { ...text, published: form.published, plus: form.plus, estimated_monthly_sales: form.revenue || null, tags };
     const res = await updateStore(data.domain, patch);
     setSaving(false);
+    if (domainRef.current !== data.domain) return;   // moved to another store while saving: don't paint this one over it
     if ("error" in res) { setSaveErr(res.error); return; }
     // A manual revenue drops the modeled price (see store-edit-action), so the read-only "Ballpark
     // revenue" row below has to go with it rather than keep showing the model's range.
@@ -242,8 +293,16 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
       : toUsd(typedLocal, data?.currency ?? null, data?.country ?? null),
   );
   const money = (v: string | null, ccy?: string | null) => (v != null ? `${ccy ? ccy + " " : ""}${Math.round(Number(v)).toLocaleString()}` : null);
-  const social = (handle: string | null, url: string, followers: number | null) =>
-    handle ? <a href={url} target="_blank" rel="noopener noreferrer" className="text-cyan hover:underline">{handle}{followers ? ` · ${followers.toLocaleString()}` : ""}</a> : null;
+  /** Renders whichever shape the column holds. ~70% of stored Instagram and Facebook values are
+   *  full URLs, so the old `https://instagram.com/${handle}` concatenation produced
+   *  `https://instagram.com/https://www.instagram.com/wayupsports` — a dead link labelled with the
+   *  whole URL. lib/social.ts does the unwrapping; a value that names no profile (a post
+   *  permalink, a Linktree) renders as nothing rather than as a broken link. */
+  const social = (value: string | null, network: "instagram" | "facebook" | "tiktok", followers: number | null) => {
+    const href = socialUrl(value, network);
+    if (!href) return null;
+    return <a href={href} target="_blank" rel="noopener noreferrer" className="text-cyan hover:underline">{socialLabel(value, network)}{followers ? ` · ${followers.toLocaleString()}` : ""}</a>;
+  };
 
   const conf = (c: string | null) => c === "good" ? "text-mint" : c === "medium" ? "text-orange-soft" : "text-cream/40";
   // The Explorer floors the band it DISPLAYS for the curated cohorts (explorer.tsx -> floorBand), so a
@@ -343,6 +402,7 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
                         <span className="w-28 shrink-0 text-xs text-cream/45">{label}</span>
                         <input value={form[k]} placeholder={hint} onChange={(e) => setForm((f) => ({ ...f, [k]: e.target.value }))}
                           className="min-w-0 flex-1 rounded-lg border border-cream/15 bg-cream/[0.04] px-2.5 py-1.5 text-cream outline-none transition placeholder:text-cream/25 focus:border-cyan/60" />
+                        <LockMark k={k} />
                       </label>
                     ))}
                   </fieldset>
@@ -368,6 +428,7 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
                       </option>
                     ))}
                   </select>
+                  <LockMark k="revenue" />
                 </label>
                 <p className="text-[11px] leading-snug text-cream/35">
                   {formBand === "New"
@@ -380,11 +441,13 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
                   <span className="w-28 shrink-0 text-xs text-cream/45">Shopify Plus</span>
                   <input type="checkbox" checked={form.plus} onChange={(e) => setForm((f) => ({ ...f, plus: e.target.checked }))} className="h-4 w-4 accent-cyan" />
                   <span className="text-xs text-cream/50">{form.plus ? "shows the PLUS badge" : "not Plus"}</span>
+                  <LockMark k="plus" />
                 </label>
                 <label className="flex items-center gap-3">
                   <span className="w-28 shrink-0 text-xs text-cream/45">Published</span>
                   <input type="checkbox" checked={form.published} onChange={(e) => setForm((f) => ({ ...f, published: e.target.checked }))} className="h-4 w-4 accent-cyan" />
                   <span className="text-xs text-cream/50">{form.published ? "visible in customer dashboard" : "banked / hidden"}</span>
+                  <LockMark k="published" />
                 </label>
               </div>
               {saveErr && <p className="mt-2 text-xs text-orange">Couldn&apos;t save: {saveErr}</p>}
@@ -392,7 +455,7 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
                 <button onClick={save} disabled={saving} className="rounded-full bg-cyan px-4 py-1.5 text-sm font-semibold text-ink-deep transition hover:bg-cyan/90 disabled:opacity-50">{saving ? "Saving…" : "Save changes"}</button>
                 <button onClick={() => setEditing(false)} disabled={saving} className="rounded-full border border-cream/15 px-4 py-1.5 text-sm text-cream/60 transition hover:text-cream">Cancel</button>
               </div>
-              <p className="mt-2 text-[11px] text-cream/35">Shared data — this changes what every customer sees. Saved as a manual override (survives re-enrichment) and logged. Payments, apps, theme, catalog size and liveness are re-observed by the crawlers, so they aren&rsquo;t editable here.</p>
+              <p className="mt-2 text-[11px] text-cream/35">Shared data — this changes what every customer sees. Every field you change is logged and locked: the crawlers leave it as you set it until you click &ldquo;unlock&rdquo;. Lists take ; or , between items. Liveness isn&rsquo;t editable &mdash; use Published to hide a store.</p>
             </div>
           )}
 
@@ -499,15 +562,17 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
                 ["Phone", data.contact_phone ? <span className="font-mono text-[13px]">{data.contact_phone}</span> : null],
                 ["Contact form", data.contact_form_url ? <a href={data.contact_form_url} target="_blank" rel="noopener noreferrer" className="text-cyan hover:underline">open</a> : null],
                 // Stored either as a full URL (company or person page) or as a bare company handle.
-                ["LinkedIn", data.linkedin ? (
-                  <a href={/^https?:\/\//.test(data.linkedin) ? data.linkedin : `https://www.linkedin.com/company/${data.linkedin}`}
+                // Through the same normaliser as the rest, so company/, in/ and a bare handle all
+                // resolve the same way and a trailing slash or ?trk= cannot reach the label.
+                ["LinkedIn", socialUrl(data.linkedin, "linkedin") ? (
+                  <a href={socialUrl(data.linkedin, "linkedin")!}
                     target="_blank" rel="noopener noreferrer" className="text-cyan hover:underline">
-                    {data.linkedin.replace(/^https?:\/\/(www\.)?linkedin\.com\//, "").replace(/\/$/, "")}
+                    {socialLabel(data.linkedin, "linkedin")}
                   </a>
                 ) : null],
-                ["Instagram", social(data.instagram, `https://instagram.com/${data.instagram}`, data.instagram_followers)],
-                ["Facebook", social(data.facebook, `https://facebook.com/${data.facebook}`, data.facebook_followers)],
-                ["TikTok", social(data.tiktok, `https://tiktok.com/@${data.tiktok}`, null)],
+                ["Instagram", social(data.instagram, "instagram", data.instagram_followers)],
+                ["Facebook", social(data.facebook, "facebook", data.facebook_followers)],
+                ["TikTok", social(data.tiktok, "tiktok", null)],
               ]} />
 
               <Card title="Payments & shipping" fields={[
@@ -537,9 +602,11 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
                 <Card title="Brands stocked">
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {data.brands.brands.map((b) => (
-                      <span key={b.key} className="inline-flex items-baseline gap-1 rounded-full border border-orange/20 bg-orange/[0.06] px-2 py-0.5 text-xs text-cream/80">
-                        {b.vendor}<span className="font-mono text-[10px] text-cream/40">{b.products}</span>
-                      </span>
+                      <a key={b.key} href={`/brands/${encodeURIComponent(b.key)}`}
+                        title={b.source === "site" ? `Named on this store's homepage. Every store selling ${b.vendor}` : `Every store selling ${b.vendor}`}
+                        className="inline-flex items-baseline gap-1 rounded-full border border-orange/20 bg-orange/[0.06] px-2 py-0.5 text-xs text-cream/80 transition hover:border-orange/50 hover:text-cream">
+                        {b.vendor}{b.products > 0 && <span className="font-mono text-[10px] text-cream/40">{b.products}</span>}
+                      </a>
                     ))}
                     {data.brands.total > data.brands.brands.length && (
                       <span className="px-1 py-0.5 font-mono text-[11px] text-cream/35">+{data.brands.total - data.brands.brands.length} more</span>

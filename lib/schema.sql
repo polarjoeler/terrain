@@ -315,6 +315,22 @@ CREATE TABLE IF NOT EXISTS integrations (
   PRIMARY KEY (owner, provider)
 );
 
+-- API keys (lib/api-keys.ts). Only a SHA-256 of the key is stored — we never need to read a key
+-- back, so there is nothing to decrypt and nothing to leak. `prefix` is the first characters of the
+-- key, kept so the settings page can tell keys apart. A key belongs to one seat (owner_email): when
+-- that seat loses access, getSubscriber() says so and every request on the key is refused.
+CREATE TABLE IF NOT EXISTS api_keys (
+  id           TEXT PRIMARY KEY,
+  owner_email  TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  prefix       TEXT NOT NULL,
+  key_hash     TEXT NOT NULL UNIQUE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_used_at TIMESTAMPTZ,
+  revoked_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_owner ON api_keys(owner_email);
+
 -- Manual lead corrections. Applied LAST by fetchLeads (after Sheet + imported),
 -- so a fix always wins regardless of source and survives re-enrichment. Any
 -- NULL column means "no override for this field". `hidden` removes a bad lead.
@@ -507,3 +523,17 @@ CREATE TABLE IF NOT EXISTS browse_cache (
   data       JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- API rate limit (one row per key per minute) and request log. lib/api-usage.ts carries the same DDL.
+CREATE TABLE IF NOT EXISTS api_usage (
+  key_id TEXT NOT NULL, minute TIMESTAMPTZ NOT NULL, n INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (key_id, minute)
+);
+CREATE TABLE IF NOT EXISTS api_requests (
+  id BIGSERIAL PRIMARY KEY, key_id TEXT NOT NULL, owner_email TEXT NOT NULL,
+  endpoint TEXT NOT NULL, status INT NOT NULL, rows INT NOT NULL DEFAULT 0,
+  charged INT NOT NULL DEFAULT 0, ms INT NOT NULL DEFAULT 0,
+  at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_api_requests_owner_at ON api_requests(owner_email, at DESC);
+CREATE INDEX IF NOT EXISTS idx_api_requests_at ON api_requests(at DESC);

@@ -19,6 +19,9 @@
  */
 
 import postgres from "postgres";
+import { workReady } from "./lib/work-ready.mjs";
+import { homepageEmail } from "./lib/store-email.mjs";
+import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 
 // LLM backend. LOCAL-FIRST: if LOCAL_LLM_URL is set (an OpenAI-compatible endpoint, e.g. Ollama's
 // http://localhost:11434/v1), enrichment runs there at $0. The paid Anthropic API is used ONLY when
@@ -31,12 +34,18 @@ const MODEL = "claude-haiku-4-5-20251001";
 const DRY = process.argv.includes("--dry");
 const ALL = process.argv.includes("--all");
 const limArg = process.argv.indexOf("--limit");
-const LIMIT = ALL ? null : limArg > -1 ? Number(process.argv[limArg + 1]) : 200;
+// --all lifts the default cap; an explicit --limit still wins. (Before 2026-11-30 --all ignored
+// --limit, so the cron's "--all --limit 6000" batches selected the whole backlog, 1.89M stores, in
+// one run that lasted weeks: its focus-first order and deadline never applied again, and stores
+// discovered after the selection, African ones included, waited for the whole list to finish.)
+const LIMIT = limArg > -1 ? Number(process.argv[limArg + 1]) : ALL ? null : 200;
 // --country KE,NG restricts enrichment to those markets (new imports rank last by
 // sales, so a plain --limit run never reaches them). Comma-separated, case-insensitive.
 const cIdx = process.argv.indexOf("--country");
 const COUNTRIES = cIdx > -1 && process.argv[cIdx + 1] ? process.argv[cIdx + 1].toUpperCase().split(",") : null;
-const CONCURRENCY = 5;
+// Stores in flight at once (each = a products.json + homepage fetch, then one LLM call). The cron sets
+// AI_ENRICH_CONC; it used to be ignored (hard-coded 5).
+const CONCURRENCY = Math.max(1, Number(process.env.AI_ENRICH_CONC) || 5);
 
 const TAXONOMY = [
   "Apparel", "Home & Garden", "Beauty & Fitness", "Food & Drink", "Sports",
@@ -47,15 +56,6 @@ const TAXONOMY = [
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 const clean = (d) => d.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/^www\./, "");
-
-// Only attribute an email to a store when its domain matches the store's — a scraped page can carry
-// an agency/host/widget address that isn't the store's (the "wrong email on a lead" bug).
-const emailHost = (e) => { const m = /@([a-z0-9.-]+\.[a-z]{2,})/i.exec(e || ""); return m ? m[1].toLowerCase() : null; };
-const sameOrg = (host, storeDomain) => {
-  if (!host || !storeDomain) return false;
-  const sd = String(storeDomain).toLowerCase().replace(/^www\./, "");
-  return host === sd || host.endsWith("." + sd) || sd.endsWith("." + host);
-};
 
 async function get(url, ms = 8000) {
   try {
@@ -81,22 +81,6 @@ function extractSocials(html) {
   return out;
 }
 
-// Placeholder / template emails that leak into theme markup — never real contacts.
-const EMAIL_JUNK = /(sentry|wixpress|example\.|godaddy|shopify\.com|fakedomain|yourdomain|your@|youremail|email@|no-?reply|donotreply|placeholder|test@|sample@|domain\.com)/i;
-
-function firstRealEmail(html, domain) {
-  const ok = (e) => !EMAIL_JUNK.test(e) && !/\.(png|jpe?g|gif|svg|webp)$/.test(e) && sameOrg(emailHost(e), domain);
-  for (const m of html.matchAll(/mailto:([^"'?]+)/gi)) {
-    const e = m[1].trim().toLowerCase();
-    if (ok(e)) return e;
-  }
-  for (const m of html.matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g)) {
-    const e = m[0].toLowerCase();
-    if (ok(e)) return e;
-  }
-  return null;
-}
-
 async function gather(domain) {
   const d = clean(domain);
   const pj = await get(`https://${d}/products.json?limit=250`);
@@ -112,17 +96,17 @@ async function gather(domain) {
     } catch { /* ignore */ }
   }
   const home = await get(`https://${d}`);
-  let title = "", metaDesc = "", socials = {}, email = null;
+  let title = "", metaDesc = "", socials = {}, email = null, html = "";
   if (home) {
-    const html = await home.text().catch(() => "");
+    html = await home.text().catch(() => "");
     title = (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim().slice(0, 160);
     metaDesc = (html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)/i)?.[1]
       || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)/i)?.[1]
       || "").trim().slice(0, 300);
     socials = extractSocials(html);
-    email = firstRealEmail(html, d);
+    email = homepageEmail(html, domain);   // own domain, else brand-named freemail; `domain` keeps a marketplace path
   }
-  return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, email };
+  return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, email, html };
 }
 
 // Nothing to classify from: no catalogue and no descriptive copy. Skip the AI
@@ -191,6 +175,23 @@ async function askLLM(g) {
   throw new Error("no LLM backend: set LOCAL_LLM_URL (local, free) or ALLOW_PAID_ENRICH=1 (paid Anthropic)");
 }
 
+// The homepage is already in hand, so read what the store runs off it too (theme, add-ons, tech,
+// Shopify app names) — the deep scan's reader, at no extra request. This is how stores outside the
+// deep scan's markets, and every new discovery, get a stack. Not banked: homepage_text (too big to keep
+// for every store worldwide) and deep_enriched_at (the deep scan still owns that clock and the text).
+function stackSet(sql, row, html) {
+  if (!html || !STACK_COLS) return sql``;
+  const m = mergeStack(row, readStack(html, { platform: row.platform, domain: row.domain }));
+  return sql`
+      theme              = ${m.theme},
+      plugins            = ${joinOrNull(m.plugins)},
+      technologies       = ${joinOrNull(m.technologies)},
+      subscription_tools = ${joinOrNull(m.subscription_tools)},
+      app_signals        = ${joinOrNull(m.app_signals)},
+      ${m.apps !== undefined ? sql`apps = ${m.apps},` : sql``}`;
+}
+let STACK_COLS = false;
+
 async function processStore(sql, row) {
   const g = await gather(row.domain);
   let category = null, description = null;
@@ -210,6 +211,7 @@ async function processStore(sql, row) {
       facebook    = COALESCE(facebook, ${g.socials.facebook ?? null}),
       tiktok      = COALESCE(tiktok, ${g.socials.tiktok ?? null}),
       email       = COALESCE(email, ${g.email}),
+      ${stackSet(sql, row, g.html)}
       ai_enriched_at = now()
     WHERE domain = ${row.domain}`;
   const tag = category ? `${category}` : lowInfo(g) ? "low-info→skipped" : "no-category";
@@ -224,7 +226,7 @@ async function main() {
     process.exit(2);
   }
   if (!DRY) console.log(LOCAL_LLM_URL ? `backend: LOCAL ${LOCAL_LLM_MODEL} @ ${LOCAL_LLM_URL}` : `backend: PAID Anthropic ${MODEL}`);
-  const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: CONCURRENCY + 1,
+  const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: Math.min(CONCURRENCY, 4) + 1,   // one short UPDATE per store; never a pool per worker (pooler ~25 conns total)
     // Per-connection timeouts: a wedged write self-terminates in ≤2min instead of holding a row lock
     // for ages and freezing the table behind a queued ALTER (the 2026-10-29 lock jam).
     connection: { statement_timeout: 120000, idle_in_transaction_session_timeout: 120000, lock_timeout: 5000 } });
@@ -239,33 +241,46 @@ async function main() {
         WHERE table_name='imported_stores' AND column_name='ai_enriched_at') present`;
       if (!present) await sql`ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS ai_enriched_at TIMESTAMPTZ`;
     }
-    const rows = await sql`
-      SELECT domain FROM imported_stores
-      WHERE published
-        AND (live_status IS NULL OR live_status NOT IN ('dead', 'migrated'))
-        AND ai_enriched_at IS NULL
-        AND (category IS NULL OR description IS NULL)
-        ${COUNTRIES ? sql`AND UPPER(country) = ANY(${COUNTRIES})` : sql``}
-      -- Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
-      -- stores bare (category/email near 0% on this week's stores). Order by discovered_at DESC — newest
-      -- first — which uses idx_imported_discovered (an index scan, not an explicit sort), so even the
-      -- --all cron stays fast on the busy DB instead of timing out on a full sort.
-      ORDER BY discovered_at DESC NULLS LAST
-      ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
+    STACK_COLS = !process.env.AI_ENRICH_NO_STACK && (await sql`SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
+    const COLS = sql`i.domain ${STACK_COLS ? sql`, i.platform, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
+    const DUE = sql`i.published
+        AND (i.live_status IS NULL OR i.live_status NOT IN ('dead', 'migrated'))
+        AND i.ai_enriched_at IS NULL
+        AND (i.category IS NULL OR i.description IS NULL)
+        ${COUNTRIES ? sql`AND UPPER(i.country) = ANY(${COUNTRIES})` : sql``}`;
+    // Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
+    // stores bare (category/email near 0% on this week's stores), so newest first (discovered_at DESC).
+    // The due stores are found on store_work (published, live, never AI-read: ~100k rows), and only those
+    // are read from imported_stores, by primary key. Walking imported_stores' own queue index instead
+    // meant stepping over ~295k published-but-dead rows at its newest end on every pick (2026-12-08),
+    // a cost that grows with every store that dies. The full rule is re-checked on imported_stores.
+    const rows = await workReady(sql)
+      ? await sql`
+        SELECT ${COLS} FROM store_work w JOIN imported_stores i ON i.domain = w.domain
+        WHERE w.published AND w.live AND w.ai_at IS NULL
+          ${COUNTRIES ? sql`AND w.country = ANY(${COUNTRIES})` : sql``}
+          AND ${DUE}
+        ORDER BY w.discovered_at DESC NULLS LAST
+        ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`
+      : await sql`SELECT ${COLS} FROM imported_stores i WHERE ${DUE}
+        ORDER BY i.discovered_at DESC NULLS LAST ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
 
     if (!rows.length) { console.log("Nothing to enrich — all live stores already have category + description."); return; }
     console.log(`Enriching ${rows.length} store(s)${DRY ? " [DRY]" : ""} at concurrency ${CONCURRENCY}…\n`);
 
-    let done = 0, aiCount = 0;
-    for (let i = 0; i < rows.length; i += CONCURRENCY) {
-      const batch = rows.slice(i, i + CONCURRENCY);
-      const results = await Promise.all(batch.map((r) => processStore(sql, r).catch((e) => {
-        console.log(`  ! ${r.domain}: ${e.message}`); return { ai: 0 };
-      })));
-      done += batch.length;
-      aiCount += results.reduce((s, r) => s + r.ai, 0);
-      if (done % 25 === 0 || done === rows.length) console.log(`— ${done}/${rows.length} (${aiCount} categorised)`);
-    }
+    // A worker pool, not lockstep batches: each worker takes the next store as soon as it finishes,
+    // so one slow site no longer holds up the stores beside it.
+    let done = 0, aiCount = 0, next = 0;
+    const worker = async () => {
+      while (next < rows.length) {
+        const r = rows[next++];
+        const res = await processStore(sql, r).catch((e) => { console.log(`  ! ${r.domain}: ${e.message}`); return { ai: 0 }; });
+        done++; aiCount += res.ai;
+        if (done % 25 === 0 || done === rows.length) console.log(`— ${done}/${rows.length} (${aiCount} categorised)`);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, rows.length) }, worker));
     console.log(`\nDone. ${done} processed, ${aiCount} categorised via AI.`);
   } finally { await sql.end(); }
 }

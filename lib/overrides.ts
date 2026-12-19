@@ -7,6 +7,7 @@
 
 import { db, ensureSchema } from "./radar/db";
 import type { Lead } from "./leads";
+import { toUsd } from "./fx";
 
 export type Override = {
   domain: string;
@@ -104,6 +105,8 @@ export async function applyOverrides(leads: Lead[]): Promise<Lead[]> {
       payments: o.payments ? o.payments.split(";").filter(Boolean) : l.payments,
       category: o.category ?? l.category,
       estMonthlySales: numOr(o.estimated_monthly_sales, l.estMonthlySales),
+      estMonthlyUsd: o.estimated_monthly_sales != null
+        ? toUsd(Number(o.estimated_monthly_sales), o.currency ?? l.currency ?? null, o.country ?? l.country ?? null) : l.estMonthlyUsd,
       productsSold: numOr(o.products_sold, l.productsSold),
       city: o.city ?? l.city,
       plan: o.plan ?? l.plan,

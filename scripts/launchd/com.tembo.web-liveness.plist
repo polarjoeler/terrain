@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.tembo.web-liveness</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>/Users/joel/storepulse/scripts/web-liveness.sh</string></array>
+  <key>WorkingDirectory</key><string>/Users/joel/storepulse</string>
+  <!-- 6h. Own hosts only, no Shopify budget; see the header of web-liveness.sh. -->
+  <key>StartInterval</key><integer>21600</integer>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>/Users/joel/storepulse/logs/web-liveness.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/joel/storepulse/logs/web-liveness.err.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict></plist>

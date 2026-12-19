@@ -41,9 +41,11 @@
  * contact_text means a better extractor (or a better local model) can be re-run for free later.
  */
 import postgres from "postgres";
+import { revealEmails } from "./lib/email-reveal.mjs";
 import { pathToFileURL } from "node:url";
 import os from "node:os";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
+import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const has = (k) => process.argv.includes(k);
@@ -134,12 +136,33 @@ const ROLE_TARGETED = new Set(["owner", "owners", "founder", "founders", "direct
 const PLACEHOLDER_LOCAL = new Set(["example", "examples", "name", "yourname", "your-name", "firstname",
   "lastname", "fullname", "user", "username", "someone", "somebody", "anyone", "demo", "dummy",
   "foo", "bar", "baz", "test", "tester", "testing", "abc", "xyz", "aaa", "asdf", "qwerty",
-  "myemail", "mymail", "myname", "address", "emailaddress", "changeme", "replaceme", "enter"]);
-const EMAIL_JUNK = /(sentry|wixpress|example\.|godaddy|shopify\.com|myshopify|fakedomain|yourdomain|your@|youremail|email@example|no-?reply|donotreply|do-not-reply|placeholder|test@|sample@|domain\.com|sentry\.io|cloudflare|wordpress\.|squarespace|bigcommerce|mailchimp|klaviyo|gorgias|zendesk|intercom|\.png|\.jpe?g|\.gif|\.svg|\.webp|u002f|%40)/i;
+  "myemail", "mymail", "myname", "address", "emailaddress", "changeme", "replaceme", "enter",
+  "xxx", "yours", "insert", "nombre", "naam", "ihre"]);
+const EMAIL_JUNK = /(sentry|wixpress|example\.|godaddy|shopify\.com|myshopify|fakedomain|yourdomain|your@|youremail|email@example|no-?reply|donotreply|do-not-reply|placeholder|test@|sample@|domain\.com|sentry\.io|cloudflare|wordpress\.|squarespace|bigcommerce|mailchimp|klaviyo|gorgias|zendesk|intercom|\.(png|jpe?g|gif|svg|webp)$|u002f|%40)/i;
 // Free mail: for an SMB in our markets the owner's gmail IS the real contact, so these are
 // accepted — but ONLY from the curated contact surface, never from homepage theme markup, where
 // a third party's address is as likely as the merchant's.
 const FREEMAIL = /@(gmail|googlemail|yahoo|ymail|hotmail|outlook|live|msn|icloud|me|aol|protonmail|proton|zoho|mail|gmx|webmail|telkomsa|vodamail|mweb|iafrica|absamail|yebo|naver|docomo|ezweb|au\.com|softbank|yahoo\.co\.jp)\./i;
+
+// A package or asset reference that parses as an address: `ecom-swiper@11.css`, `hero@2x.heic`.
+const ASSET_TLD = /\.(css|m?js|json|map|heic|avif|woff2?|ttf|eot|ico|mp4|pdf)$/i;
+// Mail domains that are never the merchant's, each seen stored as a store's contact: theme/app
+// vendors, theme demo content, and "your email here" hosts. Listed by domain because nothing about
+// the address gives them away. Checked after own-domain, so a vendor's own shop keeps its address.
+const THIRD_PARTY_HOST = new Set([
+  "stagheaddesigns.com", "notifyboost.net", "starapps.studio", "reytheme.com", "ryviu.com",
+  "scriptsbundle.com", "beeketing.com", "gist-apps.com", "outofthesandbox.com", "qodeinteractive.com",
+  "careox.com", "blonwe.com", "dispensary.com", "wpthemego.com",
+  "mysite.com", "yoursite.com", "website.com", "company.com", "yourstorename.com",
+  "email.address", "emailhere.com", "doe.com", "ejemplo.com", "xyz.co.za", "domain.co.za"]);
+
+// email.com and email.de are real freemail hosts that themes also use for "your email here", so only
+// the placeholder names seen on them are dropped: autodunerentals@email.com is a merchant.
+// A bare role word on a big freemail host is one global mailbox (info@gmail.com), never the merchant's:
+// themes and contact forms print it as filler, and it tied with the store's own address in ranking.
+const FREEMAIL_FILLER = /^(info|admin|sales|contact|hello|support|email|mail|office|enquiries|orders|shop|store|test|user)@(gmail|yahoo|hotmail|outlook)\.com$/;
+
+const EMAIL_COM_PLACEHOLDER = /^(john|jane|you|your|yours|ur|hi|tu|ton|votre|prenom|recipient|info|contact|veda|chantillon)@email\.(com|de)$/;
 
 const emailHost = (e) => { const m = /@([a-z0-9.-]+\.[a-z]{2,})/i.exec(e || ""); return m ? m[1].toLowerCase() : null; };
 const sameOrg = (host, storeDomain) => {
@@ -147,6 +170,29 @@ const sameOrg = (host, storeDomain) => {
   const sd = String(storeDomain).toLowerCase().replace(/^www\./, "");
   return host === sd || host.endsWith("." + sd) || sd.endsWith("." + host);
 };
+
+// selar.com/m/<seller>: the host is the marketplace, so "own domain" would mean the marketplace.
+const pathHosted = (domain) => /^[^/]+\/[^/]/.test(String(domain || "").trim().replace(/^https?:\/\//i, ""));
+
+/**
+ * The address a store was IMPORTED with, normalised, or null if it can't be the merchant's.
+ *
+ * Deliberately NOT a sameOrg() gate like the crawl's. Of 100 sampled ZA role mailboxes on another
+ * domain (2026-12-03), 79 were the merchant's own sister domain (brand.com / brand.co.za, the
+ * distributor behind a brand site) and 11 were leaks. Requiring own-domain-or-printed-on-the-site
+ * dropped 39 of those 79 and still kept 6 of the 11: theme demo text IS printed on the site.
+ */
+function importedEmail(raw, storeDomain) {
+  const e = String(raw || "").trim().toLowerCase();
+  // Stricter than the crawl's shape check: a stored value can be a masked address (sa***@****.com), a
+  // display name or a whole `mailto:` href, and none of those characters belong in a real one.
+  if (!/^[^@\s<>"\\:;,()*]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(e) || EMAIL_JUNK.test(e) || ASSET_TLD.test(e)) return null;
+  if (e.startsWith("abuse@") || FREEMAIL_FILLER.test(e)) return null;   // a host's complaints desk: Ecwid prints abuse@company.site on free sites
+  if (PLACEHOLDER_LOCAL.has(e.split("@")[0].replace(/[^a-z-]/g, ""))) return null;
+  const host = emailHost(e);
+  if (sameOrg(host, clean(storeDomain))) return pathHosted(storeDomain) ? null : e;
+  return THIRD_PARTY_HOST.has(host) || EMAIL_COM_PLACEHOLDER.test(e) ? null : e;
+}
 
 // Brand-as-mailbox (hello@brand / brand@brand) reaches the shop, not a named person. The store's
 // CATEGORY words count too: a bike shop's ebike@ is a product desk, not a person — that single
@@ -250,18 +296,37 @@ function classifyEmail(email, brands) {
 
 const KIND_RANK = { named: 3, role_targeted: 2, role_generic: 1 };
 
+/** Kind first, then a curated page over the homepage footer, then discovery order. One exception
+ *  comes before kind: an import on someone else's company domain never outranks an address on the
+ *  store's own, or the web agency's quentin@ beats the shop's orders@ for being a "person". */
+function rankContacts(found, storeDomain) {
+  const d = clean(storeDomain);
+  const own = (email) => sameOrg(emailHost(email), d);
+  const hasOwn = [...found.keys()].some(own);
+  const outsider = (c) => (hasOwn && c.source === "import" && !own(c.email) && !FREEMAIL.test(c.email) ? 1 : 0);
+  const srcRank = (s) => (s === "import" ? 0 : s === "/" ? 1 : 2);
+  return [...found.entries()]
+    .map(([email, v]) => ({ email, kind: v.kind, source: v.source }))
+    .sort((a, b) => (outsider(a) - outsider(b)) || (KIND_RANK[b.kind] - KIND_RANK[a.kind])
+      || (srcRank(b.source) - srcRank(a.source)))
+    .slice(0, 6);
+}
+
 /* ---- extraction ----------------------------------------------------------- */
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/g;
 
 /** Every acceptable address on this page, in document order, with a mailto: bonus.
  *  `curated` = this page is a contact/about/policy page, where a freemail address is trustworthy. */
 function emailsFrom(html, domain, curated) {
+  html = revealEmails(html);   // Cloudflare-hidden and entity-encoded addresses, as plain text
   const out = [];
   const seen = new Set();
   const push = (raw) => {
-    const e = raw.trim().toLowerCase().replace(/[.,;:)\]}'"]+$/, "");
-    if (seen.has(e) || !/^[^@\s]+@[^@\s]+\.[a-z]{2,24}$/.test(e)) return;
-    if (EMAIL_JUNK.test(e)) return;
+    const e = raw.trim().toLowerCase().replace(/[.,;:)\]}'"]+$/, "")
+      .replace(/^(%[0-9a-f]{2})+/, "").replace(/^[%._+-]+/, "");   // body text sees "%20info@…" in hrefs
+    // Same shape rule as importedEmail(): no scheme, markup or masking characters in a real address.
+    if (seen.has(e) || !/^[^@\s<>"\\:;,()*]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(e)) return;
+    if (EMAIL_JUNK.test(e) || FREEMAIL_FILLER.test(e)) return;
     if (PLACEHOLDER_LOCAL.has(e.split("@")[0].replace(/[^a-z-]/g, ""))) return;
     // Themes emit JSON-escaped markup, so an address scraped out of inline JSON can arrive with a
     // \u003e / \u0026 fragment welded to its local part (u003esupport@…). That is a mangled
@@ -276,7 +341,14 @@ function emailsFrom(html, domain, curated) {
     out.push(e);
   };
   // mailto: links first — an address someone deliberately linked beats one found in body copy.
-  for (const m of html.matchAll(/mailto:([^"'?&<>\s]+)/gi)) push(decodeURIComponent(m[1]));
+  // Read the address OUT of the href: merchants write mailto:mailto:x@…, mailto:http://x@…,
+  // mailto::x@… and mailto:%20x@…, and the whole capture used to be saved as the address. A bad
+  // %-sequence threw and failed the store's crawl; it now leaves the text as it is.
+  for (const m of html.matchAll(/mailto:([^"'?&<>\s]+)/gi)) {
+    let href = m[1];
+    try { href = decodeURIComponent(href); } catch { /* keep the raw text */ }
+    for (const a of href.match(EMAIL_RE) ?? []) push(a);
+  }
   for (const m of html.matchAll(EMAIL_RE)) push(m[0]);
   return out;
 }
@@ -299,7 +371,13 @@ const SOCIALS = {
   instagram: /instagram\.com\/([A-Za-z0-9_.]{2,30})/i,
   facebook: /facebook\.com\/([A-Za-z0-9_.-]{2,40})/i,
   tiktok: /tiktok\.com\/@([A-Za-z0-9_.]{2,30})/i,
-  linkedin: /linkedin\.com\/(?:company|in)\/([A-Za-z0-9_.-]{2,60})/i,
+  // Capture the PATH, not just the slug. `company/acme` and `in/jane-doe` are different kinds
+  // of thing, and the old non-capturing `(?:company|in)` collapsed both to a bare handle —
+  // destroying the only signal that says whether a value is an organisation page (shippable) or a
+  // personal profile (personal data under POPIA/GDPR/APPI, never exported). It also fed
+  // lib/social.ts, which assumes a bare handle IS a company and renders it as
+  // linkedin.com/company/<handle> — so a person's profile shipped as a dead company URL.
+  linkedin: /linkedin\.com\/((?:company|school|in)\/[A-Za-z0-9_.-]{2,60})/i,
 };
 const SOCIAL_JUNK = new Set(["sharer", "share", "intent", "tr", "plugins", "channel", "watch",
   "embed", "user", "c", "results", "hashtag", "p", "pin", "policy", "help", "login", "sharing"]);
@@ -308,7 +386,15 @@ function socialsFrom(html) {
   for (const [net, re] of Object.entries(SOCIALS)) {
     const m = html.match(re);
     const v = m?.[1];
-    if (v && !SOCIAL_JUNK.has(v.toLowerCase())) out[net] = v;
+    if (!v || SOCIAL_JUNK.has(v.toLowerCase())) continue;
+    if (net === "linkedin") {
+      // Personal profiles are never stored: we ship company pages plus a computed search
+      // deep-link instead (lib/linkedin.ts). Emit the same canonical URL shape as social-enrich.
+      if (/^in\//i.test(v)) continue;
+      out[net] = `https://linkedin.com/${v}`;
+      continue;
+    }
+    out[net] = v;
   }
   return out;
 }
@@ -521,12 +607,12 @@ async function crawlStore(store, nextProxy) {
   let fetches = 0, reachable = false, rateLimited = false;
 
   // A GET that treats 429/503 as "come back on another IP", once.
-  const grab = async (path) => {
-    let r = await fetchText(`https://${d}${path}`, { proxy: nextProxy() });
+  const grab = async (path, opts = {}) => {
+    let r = await fetchText(`https://${d}${path}`, { proxy: nextProxy(), ...opts });
     fetches++;
     if (throttled(r) || !r) {
       await sleep(1500 + Math.floor(Math.random() * 2000));
-      r = await fetchText(`https://${d}${path}`, { proxy: nextProxy() });
+      r = await fetchText(`https://${d}${path}`, { proxy: nextProxy(), ...opts });
       fetches++;
     }
     if (VERBOSE) console.log(`    [${d}] ${path}  ${r ? `status=${r.status} bytes=${r.text.length}` : "NULL"}`);
@@ -534,7 +620,8 @@ async function crawlStore(store, nextProxy) {
   };
 
   const absorb = (html, path, curated) => {
-    for (const e of emailsFrom(html, d, curated)) {
+    // A path-hosted store's crawl lands on the marketplace's pages, so no address there is theirs.
+    for (const e of pathHosted(store.domain) ? [] : emailsFrom(html, d, curated)) {
       if (!found.has(e)) found.set(e, { kind: classifyEmail(e, brands), source: path });
     }
     wa ??= whatsappFrom(html);
@@ -562,7 +649,11 @@ async function crawlStore(store, nextProxy) {
   // store — so retry once on a different egress before writing the store off. Without this a
   // flaky proxy stamps contact_checked_at on a live store and it drops out of the queue for
   // months (measured: a reachable store reported unreachable on the first pass).
-  const home = await grab("/");
+  // The homepage is also where the store's stack lives (theme, apps, tech), so read it in full:
+  // Shopify app embeds sit up to ~2.5 MB down a large storefront, past the 700 KB default cap
+  // (measured 12-02: the cap hid 12 of 71 embeds on 14 top ZA stores). Bytes, not requests — the
+  // Shopify edge budget counts requests.
+  const home = await grab("/", { maxBytes: 3_000_000 });
   if (!home) return { domain: d, unreachable: true };
   if (throttled(home)) return { domain: d, throttled: true, fetches };
   // Record the storefront's HTTP status on every crawl. It costs nothing — we have already made
@@ -576,9 +667,12 @@ async function crawlStore(store, nextProxy) {
   // published", it's "not open". Recording it as a contact verdict would understate coverage.
   const CLOSED = new Set([401, 402, 403, 423, 451]);
   if (CLOSED.has(home.status)) return { domain: d, closed: true, storefrontHttp, fetches };
+  let stack = null;
   if (home.status >= 200 && home.status < 400 && /html/i.test(home.contentType)) {
     reachable = true;
     absorb(home.text, "/", false);
+    // The deep scan's whole job, from the page already in hand — no second request for it.
+    stack = readStack(home.text, { platform: store.platform, domain: d });
   }
 
   const isShopify = (store.platform || "").toLowerCase() === "shopify";
@@ -603,23 +697,16 @@ async function crawlStore(store, nextProxy) {
   }
 
   // The store's own imported address is a candidate too — often the generic one, sometimes not.
-  if (store.email) {
-    const e = String(store.email).trim().toLowerCase();
-    if (/^[^@\s]+@[^@\s]+\.[a-z]{2,24}$/.test(e) && !EMAIL_JUNK.test(e) && !found.has(e)) {
-      found.set(e, { kind: classifyEmail(e, brands), source: "import" });
-    }
+  const imported = importedEmail(store.email, store.domain);
+  if (imported && !found.has(imported)) {
+    found.set(imported, { kind: classifyEmail(imported, brands), source: "import" });
   }
 
-  // Rank: kind first, then a curated page over the homepage footer, then discovery order.
-  const srcRank = (s) => (s === "import" ? 0 : s === "/" ? 1 : 2);
-  const contacts = [...found.entries()]
-    .map(([email, v]) => ({ email, kind: v.kind, source: v.source }))
-    .sort((a, b) => (KIND_RANK[b.kind] - KIND_RANK[a.kind]) || (srcRank(b.source) - srcRank(a.source)))
-    .slice(0, 6);
+  const contacts = rankContacts(found, d);
 
   return {
     domain: d, reachable, fetches, contacts, name, nameSource, role, phone, wa, form, socials, text,
-    brands, localParts: localParts(), proseName, storefrontHttp,
+    brands, localParts: localParts(), proseName, storefrontHttp, stack,
     best: contacts[0] ?? null,
     // Partial crawl: record nothing, re-queue. A verdict from a throttled crawl is a false negative.
     throttled: rateLimited && !contacts.length,
@@ -834,8 +921,15 @@ async function main() {
     const sizeOrder = hasPriority
       ? sql`(SELECT p.account_score FROM store_priority p WHERE p.domain = imported_stores.domain) DESC NULLS LAST, estimated_monthly_sales DESC NULLS LAST`
       : sql`estimated_monthly_sales DESC NULLS LAST`;
+    // app_signals only once its column exists. Read with `apps` so the stack merge can fold the app
+    // names it finds into apps (lib/storefront-stack.mjs mergeApps); without them apps is not written.
+    const HAS_APP_SIGNALS = (await sql`SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
+    const appCols = HAS_APP_SIGNALS ? sql`, apps, app_signals` : sql``;
+    const appColsS = HAS_APP_SIGNALS ? sql`, s.apps, s.app_signals` : sql``;
     const rows = DOMAINS.length
-      ? await sql`SELECT domain, name, email, platform, category FROM imported_stores WHERE domain = ANY(${DOMAINS})`
+      ? await sql`SELECT domain, name, email, platform, category, theme, plugins, technologies, subscription_tools ${appCols}
+          FROM imported_stores WHERE domain = ANY(${DOMAINS})`
       : await sql`
         -- Atomic claim-and-take. FOR UPDATE SKIP LOCKED means two workers racing at the same
         -- instant get disjoint sets instead of the same rows; the claim timestamp means a worker
@@ -860,7 +954,7 @@ async function main() {
         FOR UPDATE SKIP LOCKED
           ) c
          WHERE s.domain = c.domain
-     RETURNING s.domain, s.name, s.email, s.platform, s.category`;
+     RETURNING s.domain, s.name, s.email, s.platform, s.category, s.theme, s.plugins, s.technologies, s.subscription_tools ${appColsS}`;
 
     if (!rows.length) { console.log("nothing to do — every candidate store has a fresh contact check."); return; }
 
@@ -879,6 +973,24 @@ async function main() {
 
     console.log(`contact-enrich: ${rows.length} store(s) claimed by ${HOST}${platArg ? ` [${platArg}]` : ""}${DRY ? " [DRY]" : ""} · ≤${MAX_FETCHES} fetches each · conc ${CONC}`
       + `${NO_LLM || !LOCAL_LLM_URL ? "" : ` · local LLM ${LOCAL_LLM_MODEL}`}`);
+
+    // The homepage's stack (what deep-enrich reads) rides along on this write and stamps
+    // deep_enriched_at, so the deep lane does not fetch the same page again. Same merge rules as
+    // deep-enrich (lib/storefront-stack.mjs mergeStack). HAS_APP_SIGNALS is read above, before the claim.
+    const stackSet = (store, s) => {
+      if (!s) return sql``;
+      const m = mergeStack(store, s);
+      return sql`
+              theme             = ${m.theme},
+              plugins           = ${joinOrNull(m.plugins)},
+              technologies      = ${joinOrNull(m.technologies)},
+              subscription_tools = ${joinOrNull(m.subscription_tools)},
+              homepage_text     = ${m.homepage_text},
+              ${HAS_APP_SIGNALS ? sql`app_signals = ${joinOrNull(m.app_signals)},` : sql``}
+              ${m.apps !== undefined ? sql`apps = ${m.apps},` : sql``}
+              deep_enriched_at  = now(),`;
+    };
+    let stacked = 0;
 
     const tally = { named: 0, role_targeted: 0, role_generic: 0, form_only: 0, none: 0 };
     let done = 0, unreachable = 0, named = 0, llmCalls = 0, rateLimitHits = 0, closed = 0;
@@ -939,11 +1051,13 @@ async function main() {
 
         const t = contactType(r);
         tally[t]++;
+        if (r.stack) stacked++;
         if (t === "named") named++;
         done++;
 
         if (DRY) {
-          console.log(`● ${r.domain}  ${t.padEnd(13)} ${r.best?.email ?? "-"}  name=${r.name ?? "-"}${r.nameSource ? `(${r.nameSource})` : ""}  wa=${r.wa ?? "-"}  [${r.fetches}f]`);
+          console.log(`● ${r.domain}  ${t.padEnd(13)} ${r.best?.email ?? "-"}  name=${r.name ?? "-"}${r.nameSource ? `(${r.nameSource})` : ""}  wa=${r.wa ?? "-"}  [${r.fetches}f]`
+            + (r.stack ? `  theme=${r.stack.theme ?? "-"} apps=${r.stack.appSignals.length} tech=${r.stack.tech.length}` : ""));
         } else {
           // contact_source='manual' = an admin set this store's contact in the lead drawer
           // (app/admin/explore/store-edit-action.ts). The crawl still refreshes the ranked `contacts`
@@ -969,6 +1083,7 @@ async function main() {
               contact_text      = COALESCE(${r.text || null}, contact_text),
               storefront_http   = ${r.storefrontHttp ?? null},
               storefront_checked_at = now(),
+              ${stackSet(store, r.stack)}
               contact_checked_at = now()
             WHERE domain = ${store.domain}`.catch((e) => console.log(`  ! write ${store.domain}: ${e.message}`));
           console.log(`✓ ${r.domain}  →  ${t}${r.best ? `  ${r.best.email}` : ""}${r.name ? `  (${r.name})` : ""}`);
@@ -979,6 +1094,7 @@ async function main() {
 
     const pct = (n) => (done ? `${Math.round((n / done) * 100)}%` : "0%");
     console.log(`\nDone. ${done} store(s), ${unreachable} unreachable, ${closed} closed storefronts (402/403/423), ${rateLimitHits} rate-limited (re-queued), ${llmCalls} local-LLM calls.`);
+    console.log(`  stack read from the homepage for ${stacked} store(s) (theme/apps/tech; deep scan not needed for these)${HAS_APP_SIGNALS ? "" : " — app_signals column absent, signals not stored"}.`);
     if (rateLimitHits > done * 0.1) console.log("  ⚠ >10% rate-limited — raise --delay-ms, lower --concurrency, or check the proxy fleet.");
     console.log(`  named          ${String(tally.named).padStart(6)}  ${pct(tally.named)}   ← reaches a person`);
     console.log(`  role_targeted  ${String(tally.role_targeted).padStart(6)}  ${pct(tally.role_targeted)}   ← owner@/accounts@/press@`);
@@ -991,7 +1107,8 @@ async function main() {
 // Exported so other scripts (the name evaluator, any future extractor) judge names by exactly the
 // same rules this one does — a second copy of the validator would drift and the measurements
 // would stop being comparable.
-export { looksLikePersonName, trimNameEdges, personName, brandTokens, classifyEmail, pageText, nameFromText, nameFromJsonLd };
+export { looksLikePersonName, trimNameEdges, personName, brandTokens, classifyEmail, pageText, nameFromText, nameFromJsonLd,
+  emailsFrom, importedEmail, pathHosted, rankContacts };
 
 // Only crawl when run directly; importing this module must not kick off a sweep.
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

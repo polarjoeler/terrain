@@ -8,6 +8,7 @@ import { focusPhrase, hasTargeting, matchLevel, rankByFocus, type Focus } from "
 import { providerSlug } from "@/lib/provider-slug";
 import { focusSnapshot, type FocusSnapshot } from "@/lib/focus-data";
 import { marketLabel, marketFlag } from "@/lib/markets";
+import { usdAsLocal } from "@/lib/fx";
 import { weekRead, type Read } from "@/lib/read";
 import { StatChip, LaunchTrend } from "@/app/components/command";
 
@@ -37,7 +38,7 @@ const PERSONA: Record<string, Persona> = {
   shipping: { focus: "Shipping", line: "Which carriers are winning at checkout across the market.", ctas: [{ label: "Carrier landscape", href: "/insights/shipping" }] },
   investor: { focus: "Market growth", line: "Launches, churn and platform shift across the market.", ctas: [{ label: "Market insights", href: "/insights" }] },
   researcher: { focus: "The full dataset", line: "Slice every signal and export what you need.", ctas: [{ label: "Open insights", href: "/insights" }, { label: "Browse leads", href: "/dashboard" }] },
-  agency: { focus: "Partners & merchants", line: "The agencies and brands moving in your space.", ctas: [{ label: "Explore partners", href: "/partners" }] },
+  agency: { focus: "Partners & merchants", line: "The agencies and brands moving in your space.", ctas: [{ label: "Explore partners", href: "/partners/services" }] },
 };
 
 function greeting() {
@@ -217,8 +218,6 @@ export default async function OverviewPage() {
   );
 }
 
-const usd = (n: number) => (n >= 1e6 ? `$${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}m` : n >= 1e3 ? `$${Math.round(n / 1e3)}k` : `$${Math.round(n)}`);
-
 /** The user's focus, made visible: what they picked (in words, editable), how big that slice is,
  *  what launched in it, and its biggest stores — plus links into the views their goals point at.
  *  Size-unknown stores are shown as their own "+N" rather than folded in (lib/focus-data). */
@@ -267,7 +266,7 @@ function FocusPanel({ focus, snap }: { focus: Focus; snap: FocusSnapshot }) {
                   <span>{s.country ? marketFlag(s.country) : "🌍"}</span>
                   <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-cream">{s.domain}</span>
                   {s.category && <span className="hidden truncate text-[11px] text-cream/40 sm:inline">{s.category}</span>}
-                  <span className="shrink-0 font-mono text-[11px] text-cream/55">{s.estMonthlySales != null ? `${usd(s.estMonthlySales)}/mo est.` : s.productCount != null ? `${s.productCount} products` : ""}</span>
+                  <span className="shrink-0 font-mono text-[11px] text-cream/55">{s.estMonthlyUsd != null ? `${usdAsLocal(s.estMonthlyUsd, s.country)}/mo est.` : s.productCount != null ? `${s.productCount} products` : ""}</span>
                 </Link>
               </li>
             ))}

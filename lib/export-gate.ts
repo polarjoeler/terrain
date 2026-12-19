@@ -21,6 +21,7 @@ import { currentUser, isAdmin } from "@/lib/auth";
 import { consumeExportQuota, exportEntitlement, getSubscriber, hasAccess, usageFor } from "@/lib/subscriptions";
 import { platformsFor, resolvePlan, type PlanKey } from "@/lib/plans";
 import { sharingGate } from "@/lib/sessions";
+import { apiEntitlement } from "@/lib/api-keys";
 import type { BrowseFilters } from "@/lib/browse";
 
 type Denied = { ok: false; response: NextResponse };
@@ -28,13 +29,29 @@ type Denied = { ok: false; response: NextResponse };
  *  surface with its own entitlement (Connections) can check it without a second subscriber read. */
 type Opened = { ok: true; email: string; admin: boolean; scope: string[] | null; plan: PlanKey | null };
 
-/** Access + anti-sharing + the plan's platform ceiling. Admins export unscoped. */
+/** Which door a request came through. `web` = a signed-in browser session (cookie); `api` = an API
+ *  key (REST API or MCP), already resolved to its seat by lib/api-auth. */
+export type ExportVia = "web" | "api";
+
+/** Access + anti-sharing + the plan's platform ceiling, for the signed-in browser session.
+ *  Admins export unscoped. */
 export async function openExport(): Promise<Denied | Opened> {
   const email = await currentUser();
   if (!email) {
     return { ok: false, response: NextResponse.json({ error: "Not signed in" }, { status: 401 }) };
   }
+  return openExportFor(email, { via: "web" });
+}
 
+/** The gate itself, for an identity the caller has already established — a session cookie
+ *  (openExport) or an API key (lib/api-auth). One function, so the website and the API cannot
+ *  disagree about what a seat may take.
+ *
+ *  The two doors differ in exactly two places:
+ *    - `api` also requires the plan's API entitlement (Partner, not on trial).
+ *    - `web` runs the device-count sharing gate. An API key has no browser session to count, so it
+ *      skips that; keys are capped per seat and rate-limited instead. */
+export async function openExportFor(email: string, opts: { via: ExportVia }): Promise<Denied | Opened> {
   const admin = isAdmin(email);
   let scope: string[] | null = null;
   let plan: PlanKey | null = null;
@@ -42,6 +59,14 @@ export async function openExport(): Promise<Denied | Opened> {
     const sub = await getSubscriber(email).catch(() => null);
     if (!hasAccess(sub)) {
       return { ok: false, response: NextResponse.json({ error: "no_access" }, { status: 403 }) };
+    }
+    // The API door is checked first so a Leads/Intelligence key hears "API is on Partner", not an
+    // unrelated export refusal.
+    if (opts.via === "api") {
+      const api = apiEntitlement(sub, false);
+      if (!api.allowed) {
+        return { ok: false, response: NextResponse.json({ error: api.reason, upgrade: api.upgrade }, { status: 403 }) };
+      }
     }
     // Whether a trial may export, and how much, is exportEntitlement's call — not this gate's. A
     // trial on an unmetered plan exports at the entry tier's monthly cap; a trial on a metered one
@@ -58,6 +83,7 @@ export async function openExport(): Promise<Denied | Opened> {
     scope = platformsFor(sub?.plan);
     plan = resolvePlan(sub?.plan);
   }
+  if (opts.via === "api") return { ok: true, email, admin, scope, plan };
 
   // Anti-sharing: block bulk export when the seat is signed in from too many devices at once
   // (the classic shared-login signal). Browsing stays open; only exfiltration is gated.

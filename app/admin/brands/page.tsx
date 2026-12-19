@@ -20,14 +20,18 @@ function StoreRow({ s }: { s: BrandStore }) {
         </div>
         <a href={`https://${s.domain}`} target="_blank" rel="noopener noreferrer" className="block truncate font-mono text-[11px] text-cream/40 hover:underline">{s.domain}</a>
       </div>
-      <div className="w-40 shrink-0">
-        <div className="flex justify-between font-mono text-[11px] text-cream/50">
-          <span>{s.products.toLocaleString()} products</span><span>{pct(s.share)}</span>
+      {s.source === "site" ? (
+        <div className="w-40 shrink-0 text-[11px] text-cream/50" title={s.snippet ?? undefined}>named on site · <span className="text-cream/35">{(s.snippet ?? "").slice(0, 40)}…</span></div>
+      ) : (
+        <div className="w-40 shrink-0">
+          <div className="flex justify-between font-mono text-[11px] text-cream/50">
+            <span>{s.products.toLocaleString()} products{s.source === "both" ? " · +site" : ""}</span><span>{pct(s.share)}</span>
+          </div>
+          <div className="mt-1 h-1 rounded-full bg-cream/10">
+            <div className="h-1 rounded-full bg-orange-soft/70" style={{ width: pct(s.share) }} />
+          </div>
         </div>
-        <div className="mt-1 h-1 rounded-full bg-cream/10">
-          <div className="h-1 rounded-full bg-orange-soft/70" style={{ width: pct(s.share) }} />
-        </div>
-      </div>
+      )}
     </li>
   );
 }

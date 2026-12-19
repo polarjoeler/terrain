@@ -23,6 +23,7 @@
  */
 
 import { db as sharedDb } from "./db";
+import { revExpr, toUsd } from "./fx";
 import { inFocus, type Focus, type Matchable } from "./focus";
 
 function db() {
@@ -48,7 +49,8 @@ export type AlertEvent = {
   name: string | null;
   country: string | null;
   category: string | null;
-  estMonthlySales: number | null;
+  estMonthlySales: number | null;   // raw, as logged; unit is mixed (see lib/focus)
+  estMonthlyUsd: number | null;     // revExpr() from the store row — what the focus size bands test
   /** The platform it was on while we tracked it — the one a customer's focus is about. */
   leftPlatform: string | null;
   /** Where it went. Only set for a switch. */
@@ -77,11 +79,13 @@ export async function recentEvents(opts: { windowDays?: number; limit?: number }
   const limit = opts.limit ?? 500;
   const rows = await db()<{
     domain: string; name: string | null; status: string; migrated_to: string | null;
-    country: string | null; category: string | null; est: string | null;
+    country: string | null; category: string | null; est: string | null; est_usd: string | null;
     left_platform: string | null; churned_at: Date;
   }[]>`
     SELECT c.domain, c.name, c.status, c.migrated_to, c.country, c.category,
            c.estimated_monthly_sales AS est,
+           -- Own subquery: revExpr() names its columns bare, and churn_log shares some of them.
+           (SELECT ${db().unsafe(revExpr())} FROM imported_stores WHERE domain = c.domain) AS est_usd,
            -- migrated_from FIRST: once a move is confirmed, imported_stores.platform holds where the
            -- store went, not where it came from, so reading i.platform alone would report the
            -- destination as the origin ("left WooCommerce for WooCommerce").
@@ -110,6 +114,7 @@ export async function recentEvents(opts: { windowDays?: number; limit?: number }
     country: r.country,
     category: r.category,
     estMonthlySales: r.est == null ? null : Number(r.est),
+    estMonthlyUsd: r.est_usd != null ? Number(r.est_usd) : toUsd(r.est == null ? null : Number(r.est), null, r.country),
     leftPlatform: r.left_platform,
     movedTo: r.migrated_to,
     detectedAt: new Date(r.churned_at),
@@ -123,7 +128,7 @@ const matchable = (e: AlertEvent): Matchable => ({
   platform: e.leftPlatform,
   country: e.country,
   category: e.category,
-  estMonthlySales: e.estMonthlySales,
+  estMonthlyUsd: e.estMonthlyUsd,
   productCount: null,
 });
 

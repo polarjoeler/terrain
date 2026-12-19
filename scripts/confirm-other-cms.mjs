@@ -45,7 +45,7 @@ const pArg = arg("--platform", null);   // narrow to platforms (comma list, case
 const countries = cArg ? cArg.split(",").map((c) => c.trim().toUpperCase()) : null;   // null = worldwide
 
 // Self-hosted / not-DNS-fingerprintable dedicated platforms (HTTP-labelled by reconcile-probed).
-const SELF_HOSTED = ["prestashop", "magento", "opencart", "shopware", "ec-cube", "oscommerce", "zen cart", "virtuemart"];
+const SELF_HOSTED = ["prestashop", "magento", "opencart", "shopware", "ec-cube", "oscommerce", "zen cart", "virtuemart", "bagisto"];
 // Plus every `commerce` row of the shared hosted-platform table. Shopify has its own lanes; Selar is
 // path-based (selar.com/<shop>) and has its own sitemap ingester.
 const NOT_HERE = new Set(["shopify", "selar"]);
@@ -57,7 +57,8 @@ export const STORE_CMS = [...new Set([...SELF_HOSTED, ...HOSTED])];
 // country and its platform tags are vendor guesses (2026-11-13: balenciaga.com "JP", cartier.com "MA",
 // builtwith.com "Salesforce Commerce Cloud"); publishing them would put global brands into African
 // dashboards. They stay banked until crux-country.mjs re-derives their country.
-const UNTRUSTED_SOURCES = ["crux-ranked"];
+// crux-sweep.mjs (every CrUX market at once, 2026-11-19) labels the same way, so the same rule holds.
+const UNTRUSTED_SOURCES = ["crux-ranked", "crux-sweep"];
 // …unless BOTH labels now carry evidence: the country (crux-country.mjs or a store-level lane) AND the
 // platform, via the DNS fingerprint (detect-builders/CT set hosting_provider = platform). ingest-ranked's
 // own homepage platform guesses are not evidence (11-13: lavanguardia.com "VTEX", train-times.net

@@ -14,6 +14,7 @@ import postgres from "postgres";
 import { canonicalApps } from "../lib/apps-canon.ts";
 import { normalizeCcy } from "../lib/fx.ts";
 import { applySchema } from "../lib/ensure-schema.ts";
+import { firstListedEmail } from "./lib/store-email.mjs";
 
 const SOURCE = "storeleads-2026-08";
 const BATCH = 150; // small batches keep each INSERT under Supabase's statement timeout
@@ -85,7 +86,7 @@ function mapRow(r) {
     merchant_name: demoji((r.merchant_name || "").trim()) || null,
     country: (r.country_code || "ZA").trim().toUpperCase(),
     currency: normalizeCcy(r.currency),   // canonical upper-case; see lib/fx.ts
-    email: first(r.emails),
+    email: firstListedEmail(r.emails, domain),
     phone: first(r.phones),
     plus: /plus/i.test(plan || ""),
     plan,

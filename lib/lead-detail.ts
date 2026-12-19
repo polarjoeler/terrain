@@ -6,6 +6,8 @@ import { getStoreGroup, type StoreGroup } from "./store-groups";
 import { getStoreBrands, type StoreBrand } from "./brands";
 import { sideTables } from "./browse";
 import { bandSqlExpr } from "./fx";
+import { hasFieldLocks } from "./field-locks";
+import { VISIBLE_MARKETS } from "./markets";
 
 function db() {
   return sharedDb();
@@ -53,6 +55,8 @@ export type LeadDetail = {
    *  `revenue_ballpark_usd` says whether the MODEL priced this store at all, which is what the
    *  drawer gates the ballpark card (and the raw-estimate fallback) on. */
   revenue_band: string | null; revenue_confidence: string | null; revenue_ballpark_usd: string | null;
+  /** Columns an admin set by hand and locked against the crawlers (lib/field-locks.ts), or null. */
+  locked_fields: string[] | null;
   /** Set by /api/lead: the viewer is an admin (may edit; sees vendor estimates). */
   canEdit?: boolean;
   /** Curated tags (store_tags) — shown + editable in the admin drawer. */
@@ -96,12 +100,30 @@ type SideRaw = {
   nt_raw: { reason: string; observed_at: string | null } | null;
 };
 
-export async function getLeadDetail(domain: string): Promise<LeadDetail | null> {
+/** Who is asking, for the visibility gate. `null` = an admin: every row, published or not, any
+ *  market. Otherwise a customer, who may see exactly what browse would show them: a PUBLISHED row in
+ *  a visible market, on a platform their plan covers (`platforms: null` = every platform, Partner).
+ *
+ *  Required rather than optional on purpose. Before this, the drawer endpoint fetched any row by
+ *  domain, so a subscriber who typed a domain could read unpublished bulk imports (bought data we
+ *  don't resell) and stores outside their plan (a Leads seat reading a Woo store). Making every
+ *  caller say who it serves means a new surface (the public API) can't inherit that by default. */
+export type DetailViewer = { platforms: string[] | null } | null;
+
+export async function getLeadDetail(domain: string, viewer: DetailViewer): Promise<LeadDetail | null> {
   const d = domain.trim().toLowerCase();
   const sql = db();
+  // The same three conditions buildWhere() applies to every customer browse — not the live-only or
+  // not_a_store defaults, because customers reach dead/migrated/brochure stores through browse's own
+  // status and activity facets, and the drawer must open for those rows too. A row outside the gate
+  // reads as "not found", so its existence isn't confirmed either.
+  const gate = viewer === null ? sql`true` : sql`published
+      AND country = ANY(${[...VISIBLE_MARKETS]})
+      ${viewer.platforms ? sql`AND platform = ANY(${viewer.platforms})` : sql``}`;
   // The side tables ride along in the one row query (PK lookups), so the drawer pays no extra round
   // trip for them. Left out while a table doesn't exist yet (before its script's --migrate).
   const side = await sideTables();
+  const locks = await hasFieldLocks();
   const [r] = await sql<(LeadDetail & SideRaw)[]>`
     SELECT domain, name, category, country, city, theme, platform, plus, published,
            activity_tier, activity_score, hosting_provider, hosting_asn, platform_version, plugins, technologies,
@@ -115,13 +137,14 @@ export async function getLeadDetail(domain: string): Promise<LeadDetail | null> 
            launched_at, launched_source, first_seen, first_product_at, discovered_at,
            source, live_status, migrated_from, migrated_at,
            crux_rank, crux_rank_month, crux_trend, revenue_confidence, revenue_ballpark_usd,
+           ${locks ? sql`locked_fields` : sql`NULL::text[]`} AS locked_fields,
            ${sql.unsafe(bandSqlExpr())} AS revenue_band,
            COALESCE((SELECT array_agg(tag ORDER BY tag) FROM store_tags WHERE store_tags.domain = imported_stores.domain), '{}') AS tags,
            ${side.dns ? sql`(SELECT to_jsonb(x) FROM (SELECT email_provider, tools, verified, checked_at, gone
               FROM store_dns sd WHERE sd.domain = imported_stores.domain) x)` : sql`NULL::jsonb`} AS dns_raw,
            ${side.nt ? sql`(SELECT to_jsonb(x) FROM (SELECT reason, observed_at
               FROM store_not_trading nt WHERE nt.domain = imported_stores.domain) x)` : sql`NULL::jsonb`} AS nt_raw
-    FROM imported_stores WHERE domain = ${d} LIMIT 1`;
+    FROM imported_stores WHERE domain = ${d} AND ${gate} LIMIT 1`;
   if (!r) return null;
   const { dns_raw: dr, nt_raw: nr } = r;
   delete (r as Partial<SideRaw>).dns_raw;

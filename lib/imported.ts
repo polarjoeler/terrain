@@ -13,7 +13,7 @@ import type { Lead } from "./leads";
 import { cleanPayments } from "./payments-taxonomy";
 import { applyOverrides } from "./overrides";
 import { VISIBLE_MARKETS } from "./markets";
-import { normalizeCcy } from "./fx.ts";
+import { normalizeCcy, revExpr } from "./fx.ts";
 
 let _ready: Promise<void> | null = null;
 
@@ -421,7 +421,7 @@ export async function publishedLeads(country?: string, platform?: string): Promi
            CASE WHEN contact_checked_at IS NOT NULL THEN COALESCE(contact_email, email) ELSE email END AS email,
            contact_type, contact_name, contact_role, whatsapp, contact_form_url,
            first_product_at, plus, first_seen, discovered_at, created_at, country, currency, payments, theme,
-           category, estimated_monthly_sales, products_sold, city, plan,
+           category, estimated_monthly_sales, ${db().unsafe(revExpr())} AS est_usd, products_sold, city, plan,
            description, technologies, instagram, facebook, tiktok,
            instagram_followers, facebook_followers
     FROM imported_stores
@@ -457,6 +457,7 @@ export async function publishedLeads(country?: string, platform?: string): Promi
     finalUrl: null,
     category: str(r.category),
     estMonthlySales: numOrNull(r.estimated_monthly_sales),
+    estMonthlyUsd: numOrNull(r.est_usd),
     productsSold: numOrNull(r.products_sold),
     city: str(r.city),
     plan: str(r.plan),

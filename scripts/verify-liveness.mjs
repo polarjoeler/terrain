@@ -32,7 +32,9 @@
 import { readFileSync } from "node:fs";
 import postgres from "postgres";
 import { applySchema } from "../lib/ensure-schema.ts";
+import { samePlatformFamily } from "../lib/platform-canon.ts";
 import { logChurn } from "./lib/churn.mjs";
+import { shopConnection } from "./lib/shop-connected.mjs";
 
 const DEAD_AFTER = 2;
 const MIGRATE_AFTER = 2;   // consecutive reachable-but-not-Shopify checks before "migrated"
@@ -57,13 +59,13 @@ const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
-async function getOnce(url, timeoutMs) {
+async function getOnce(url, timeoutMs, redirect = "follow") {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     return await fetch(url, {
       signal: ctrl.signal,
-      redirect: "follow",
+      redirect,
       headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
     });
   } catch {
@@ -119,6 +121,7 @@ const PLATFORMS = {
   "Paystack Storefront": ["paystack.shop"],                            // NG/GH/ZA payment-provider storefront (path-based)
   "Flutterwave Store": ["flutterwave.store"],                          // NG/Africa SME storefront
   Medusa: ["medusajs", "medusa-react", "x-medusa-"],                   // headless open-source
+  Bagisto: ["/vendor/webkul/", "bagisto"],                             // open-source Laravel commerce
 };
 
 function detectPlatform(html, headerBlob) {
@@ -171,8 +174,16 @@ async function classify(domain) {
     // HTTP failed — DNS tells dead (domain gone) from throttled (still resolves).
     const ips = await dnsResolves(domain);
     if (!ips) return { reachable: false, shopify: false, platform: null, dnsDead: true };
-    if (ips.some((ip) => ip.startsWith("23.227.38."))) // Shopify's range
+    if (ips.some((ip) => ip.startsWith("23.227.38."))) { // Shopify's range
+      // Pointing at Shopify is not the same as having a shop there: a closed or disconnected shop keeps
+      // its DNS and refuses https, which read as healthy here and would undo meta-liveness's verdict.
+      const gone = await shopConnection(domain, async (url) => {
+        const r = await getOnce(url, 9000, "manual");
+        return r && { status: r.status, text: r.status === 409 ? await r.text().catch(() => "") : "" };
+      }).catch(() => null);
+      if (gone === "not_connected") return { reachable: false, shopify: false, platform: null };
       return { reachable: true, shopify: true, platform: "Shopify" };
+    }
     return { reachable: false, shopify: false, platform: null }; // resolves but HTTP-throttled
   }
   // A homepage that 404s/410s is gone — route to the dead path (still 2-miss protected), not the
@@ -228,7 +239,16 @@ function nextStatus(old, miss, { reachable, shopify, dnsDead, frozen, platform }
   // A migration needs a BEFORE as well as an after. With no recorded platform we never knew the
   // store was Shopify, so identifying one now is a CLASSIFICATION, not a move — live_platform is
   // still written (the data improves) but the store stays active rather than churning.
-  const moved = !!platform && !!knownPlatform && platform.toLowerCase() !== knownPlatform.toLowerCase();
+  // AND the two labels must name different STACKS, not just different strings. WooCommerce,
+  // SureCart and WP eCommerce are WordPress plugins: this probe tests Woo's homepage markers
+  // before WordPress's, so a Woo store that defers its assets — or is showing an
+  // under-construction page — reads as "WordPress" and looked like a move. That fiction was 199
+  // of the 745 platform changes Insights counted (2026-11-18). samePlatformFamily is shared with
+  // the readers in lib/insights.ts so the definition cannot drift. This is the FOURTH incarnation
+  // of this same false positive; keep the guard here, at the source.
+  const moved = !!platform && !!knownPlatform
+    && platform.toLowerCase() !== knownPlatform.toLowerCase()
+    && !samePlatformFamily(platform, knownPlatform);
   if (moved) return { status: miss + 1 >= MIGRATE_AFTER ? "migrated" : (old || "active"), miss: miss + 1 };
   return { status: "active", miss: 0 };
 }
