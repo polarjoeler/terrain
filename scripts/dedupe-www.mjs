@@ -130,6 +130,12 @@ let totals = { pairs: 0, merged: 0, countryRescued: 0, moved: 0, sideDeleted: 0,
  *  written to disk, turns that back into minutes. */
 const WORKLIST = `${BACKUP_DIR}/worklist-${VISIBLE_ONLY ? "visible" : "all"}.tsv`;
 
+/* The explicit range is what makes this finish. The database collation is en_US.UTF-8, where
+ * LIKE 'www.%' cannot bound a btree scan, so with only `domain > cursor` the first batch walked the
+ * primary key from '' through every non-www domain (8.5M rows) and hit the statement timeout: the
+ * drain failed every day from 2026-12-14 with ~2,900 pairs left. Every 'www.…' name sorts in
+ * ['www.', 'wwx') under that collation too, so the bounds change nothing about which rows match;
+ * they only tell the index where to start and stop. Measured: a 2,000-pair batch in ~6s. */
 async function buildWorklist() {
   mkdirSync(BACKUP_DIR, { recursive: true });
   const out = createWriteStream(WORKLIST);
@@ -139,13 +145,13 @@ async function buildWorklist() {
       ? await sql`
           SELECT w.domain AS www, b.domain AS bare FROM imported_stores w
           JOIN imported_stores b ON b.domain = substring(w.domain from 5)
-          WHERE w.domain LIKE 'www.%' AND w.domain > ${cursor}
+          WHERE w.domain LIKE 'www.%' AND w.domain > ${cursor} AND w.domain >= 'www.' AND w.domain < 'wwx'
             AND w.published AND UPPER(w.country) = ANY(${VISIBLE_MARKETS})
           ORDER BY w.domain LIMIT ${BATCH}`
       : await sql`
           SELECT w.domain AS www, b.domain AS bare FROM imported_stores w
           JOIN imported_stores b ON b.domain = substring(w.domain from 5)
-          WHERE w.domain LIKE 'www.%' AND w.domain > ${cursor}
+          WHERE w.domain LIKE 'www.%' AND w.domain > ${cursor} AND w.domain >= 'www.' AND w.domain < 'wwx'
           ORDER BY w.domain LIMIT ${BATCH}`;
     if (!rows.length) break;
     cursor = rows[rows.length - 1].www;
