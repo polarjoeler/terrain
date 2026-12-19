@@ -35,6 +35,8 @@ function db() {
 }
 
 export const MAX_LIMIT = 100;
+/** Rows per MCP search_stores call: an assistant pays for every row in context, so fewer than REST. */
+export const MCP_MAX_LIMIT = 25;
 /** How deep a cursor may page (offset + limit). Offset paging gets slower the deeper it goes; past
  *  this the answer is a narrower filter, not page 101. */
 export const MAX_DEPTH = 10_000;
