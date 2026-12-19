@@ -44,8 +44,11 @@
  *               false). That is the same OR rule dedupe-www uses; otherwise folding would delete
  *               a lead instead of de-duplicating it.
  *
- * COST: one homepage fetch (2-3 with hops) per domain, two at a time with a pause, capped by
- * --limit per run, and each verdict cached for 30 days in --state. Answers it cannot read (no
+ * COST: one homepage fetch (2-3 with hops) per domain, ONE at a time with a 2.5s gap, capped by
+ * --limit (300) per run, and each verdict cached for 30 days in --state. Most candidates are
+ * Shopify, and Rex's own IP carries ~900 Shopify requests a day across every lane: the first live
+ * run (600 domains, two at a time, 2026-12-19) drew 576 x 429 and stayed rate-limited afterwards.
+ * Ten 429s in a row end the fetch phase for that run. Answers it cannot read (no
  * answer, 429, 5xx) are not cached, so a bad night does not stick.
  *
  *   node --env-file=.env.local scripts/fold-redirect-aliases.mjs                 # dry run
@@ -59,12 +62,12 @@ import { homedir } from "node:os";
 const argv = process.argv.slice(2);
 const arg = (k, d) => { const i = argv.indexOf(k); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const EXECUTE = argv.includes("--execute");
-const LIMIT = Number(arg("--limit", 600));
+const LIMIT = Number(arg("--limit", 300));
 const CSV = arg("--csv", null);
 const STATE = arg("--state", `${homedir()}/storepulse/logs/redirect-alias-state.json`);
 const RECHECK_DAYS = 30;
 const MAX_GROUP = 8;            // a "same shop" of more domains than this is a bad shop_id, not a shop
-const GAP_MS = 900;
+const GAP_MS = Number(arg("--gap-ms", 2500));   // one fetch at a time; see COST above
 const UA = "TerrainBot/1.0 (+https://heyterrain.com/about; store check)";
 
 // Verbatim from lib/markets.ts VISIBLE_MARKETS (dashboard gate = published AND country in these).
@@ -154,15 +157,30 @@ async function main() {
   const due = [...cand].filter((d) => !state[d] || now - state[d].at > RECHECK_DAYS * 864e5)
     .sort((a, b) => (fromShop.has(b) - fromShop.has(a)) || a.localeCompare(b)).slice(0, LIMIT);
   console.log(`fetching ${due.length} homepages (${cand.size - due.length} already known or over --limit ${LIMIT})…`);
-  let failed = 0;
-  await mapPaced(due, 2, async (d, k) => {
+  // A 429 is Shopify telling this IP to slow down: honour it by ending the fetch phase, not by
+  // carrying on through the list (the first live run, 2026-12-19, sent 600 and got 576 x 429 while
+  // the browser checkout lane was using Rex's Shopify budget). Unanswered domains are simply
+  // tried on the next run.
+  const BACKOFF_AFTER = 10;
+  let failed = 0, run429 = 0, stopped = false;
+  const why = {};
+  await mapPaced(due, 1, async (d, k) => {
+    if (stopped) return;
     const r = await finalHost(d);
-    if (r.error) { failed++; return; }
+    if (r.error) {
+      failed++; why[r.error] = (why[r.error] ?? 0) + 1;
+      if (r.error === "http429" && ++run429 >= BACKOFF_AFTER && !stopped) {
+        stopped = true;
+        console.log(`  ${BACKOFF_AFTER} rate-limit answers in a row: stopping fetches for this run`);
+      }
+      return;
+    }
+    run429 = 0;
     state[d] = { at: now, final: r.final, hops: r.hops, status: r.status };
     if ((k + 1) % 100 === 0) { saveState(state); console.log(`  …${k + 1}/${due.length}`); }
   });
   saveState(state);
-  console.log(`  ${failed} gave no usable answer (not cached, retried next run)`);
+  console.log(`  ${failed} gave no usable answer (not cached, retried next run)`, failed ? why : "");
 
   // 3. Decide, for every candidate with a cached answer.
   const offsite = [...cand].filter((d) => state[d] && apex(state[d].final) !== apex(d));
