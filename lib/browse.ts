@@ -86,6 +86,13 @@ export type BrowseFilters = {
    *  reachableContact: it reaches a person, but on a different channel with different rules
    *  (one-to-one, no bulk send), so a list built on it must be a deliberate choice. */
   hasWhatsapp?: boolean;
+  /** Stores where we INFERRED a personal address from the owner's name and a verifier then
+   *  confirmed the mailbox accepts mail (contact_guess_status = 'verified').
+   *  Deliberately NOT folded into reachableContact: that filter means the merchant PUBLISHED an
+   *  address that reaches a person, whereas this means the mailbox provably exists and the person
+   *  behind it is our inference. Different strength of claim, so it stays a separate choice and no
+   *  saved list silently changes meaning. */
+  verifiedGuess?: boolean;
   tier?: "top100" | "top500";
   /** Store groups (scripts/build-store-groups.mjs): `grouped` = stores whose operator runs other
    *  stores too; `group` = every store in one group (the drawer's "show all"). */
@@ -155,6 +162,11 @@ export type BrowseStats = {
   /** ...of which these have NO email that reaches a person — the segment where WhatsApp is the
    *  only way in, and the one worth a tile of its own. */
   whatsappOnly?: number;
+  /** Stores carrying a personal address we inferred and a verifier then confirmed as deliverable.
+   *  Not computed yet: store_browse and the browse rollup have no contact_guess_status column, and
+   *  adding one is a migrate step (scripts/store-browse.mjs --migrate). Until then it stays undefined
+   *  and the explorer shows no count for it; the filter itself works. */
+  verifiedGuess?: number;
 };
 
 export type BrowseResult = {
@@ -321,6 +333,11 @@ function buildWhere(f: BrowseFilters, side: SideTables = NO_SIDE, src: Src = "im
   if (f.reachableContact) conds.push(sql`contact_type = ANY(${[...REACHABLE_TYPES]}) AND ${sql.unsafe(DELIVERABLE)}`);
   if (f.deliverable) conds.push(sql.unsafe(DELIVERABLE));
   if (f.hasWhatsapp) conds.push(sql`whatsapp IS NOT NULL AND whatsapp <> ''`);
+  // store_browse has no contact_guess_status column (see BrowseStats.verifiedGuess), so on the slim
+  // table the filter reads the ~100 verified rows from imported_stores by domain.
+  if (f.verifiedGuess) conds.push(slim
+    ? sql`domain IN (SELECT domain FROM imported_stores WHERE contact_guess_status = 'verified')`
+    : sql`contact_guess_status = 'verified'`);
   if (f.noPayment) conds.push(sql`payments_checked_at IS NOT NULL AND (payments IS NULL OR payments = '')`);
   if (f.grouped) conds.push(sql.unsafe(`domain IN ${GROUPED_SET}`));
   if (f.group) conds.push(sql`domain IN (SELECT domain FROM store_group_members WHERE group_id = ${f.group})`);
