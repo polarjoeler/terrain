@@ -26,6 +26,9 @@ import { scopeFilters } from "./export-gate";
 import { getLeadDetail } from "./lead-detail";
 import { appList } from "./apps-canon";
 import { socialUrl } from "./social";
+import { getSubscriber, usageFor } from "./subscriptions";
+import { planOf } from "./plans";
+import { currentMinuteUsage, RATE_PER_MINUTE } from "./api-usage";
 
 function db() {
   return sharedDb();
@@ -359,4 +362,21 @@ export async function filterValues(caller: { scope: string[] | null }, kind: str
     throw new ApiFail(503, "not_cached", "Filter values for that combination aren't cached yet. Retry without the country/platform narrowing, or in a few minutes.", 60);
   }
   return agg.facets[facet] ?? [];
+}
+
+/* ---- account ----------------------------------------------------------------------------------- */
+
+/** What /me and the MCP my_usage tool report: plan, platforms, this month's rows, the rate limit. */
+export async function accountInfo(caller: { email: string; admin: boolean; scope: string[] | null; keyId: string; keyPrefix: string }) {
+  const sub = caller.admin ? null : await getSubscriber(caller.email).catch(() => null);
+  const u = usageFor(sub);
+  const used = await currentMinuteUsage(caller.keyId).catch(() => 0);
+  return {
+    email: caller.email,
+    key: { prefix: caller.keyPrefix },
+    plan: caller.admin ? { key: "admin", label: "Admin" } : { key: u.plan.key, label: planOf(sub?.plan).label },
+    platforms: caller.scope ?? "all",
+    usage: caller.admin ? null : { month: new Date().toISOString().slice(0, 7), rowsUsed: u.used, rowLimit: u.limit, rowsRemaining: u.remaining },
+    rateLimit: { perMinute: RATE_PER_MINUTE, usedThisMinute: used },
+  };
 }

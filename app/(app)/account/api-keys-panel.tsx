@@ -100,6 +100,10 @@ export function ApiKeysPanel({ api }: { api: Api }) {
               Keys act as you: same plan, same monthly export allowance. Send it as <span className="font-mono">Authorization: Bearer …</span>.
               Check a key with <span className="font-mono">GET https://heyterrain.com/api/v1/me</span>.
             </p>
+            <p className="mt-2 text-xs text-cream/35">
+              AI assistants (Claude, Cursor, VS Code) connect over MCP at <span className="font-mono">https://heyterrain.com/api/mcp</span> with the same key. In Claude Code:{" "}
+              <span className="font-mono break-all">claude mcp add --transport http terrain https://heyterrain.com/api/mcp --header &quot;Authorization: Bearer YOUR_KEY&quot;</span>
+            </p>
           </div>
         )}
 
