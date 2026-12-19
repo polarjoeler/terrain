@@ -16,11 +16,10 @@ import type { ApiCaller } from "./api-auth";
 import { chargeExport } from "./export-gate";
 import { logApiRequest } from "./api-usage";
 import {
-  ApiFail, FILTER_KINDS, SORT_KEYS, accountInfo, countStores, filterValues, getStore, parseFilters, searchStores,
+  ApiFail, FILTER_KINDS, MCP_MAX_LIMIT, SORT_KEYS, accountInfo, countStores, filterValues, getStore, parseFilters, searchStores,
   type FilterInput,
 } from "./api-v1";
 
-export const MCP_MAX_LIMIT = 25;
 
 const list = (what: string) => z.array(z.string()).optional().describe(what);
 

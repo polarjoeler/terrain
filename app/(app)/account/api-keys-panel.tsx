@@ -98,7 +98,8 @@ export function ApiKeysPanel({ api }: { api: Api }) {
             </div>
             <p className="mt-2 text-xs text-cream/35">
               Keys act as you: same plan, same monthly export allowance. Send it as <span className="font-mono">Authorization: Bearer …</span>.
-              Check a key with <span className="font-mono">GET https://heyterrain.com/api/v1/me</span>.
+              Check a key with <span className="font-mono">GET https://heyterrain.com/api/v1/me</span>.{" "}
+              <a href="/docs/api" className="text-cyan hover:underline">API docs</a> · <a href="/docs/mcp" className="text-cyan hover:underline">MCP setup</a>
             </p>
             <p className="mt-2 text-xs text-cream/35">
               AI assistants (Claude, Cursor, VS Code) connect over MCP at <span className="font-mono">https://heyterrain.com/api/mcp</span> with the same key. In Claude Code:{" "}

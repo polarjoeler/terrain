@@ -12,7 +12,8 @@ const list = (name: string, description: string) => ({
 const bool = (name: string, description: string) => ({ name, in: "query", required: false, description, schema: { type: "boolean" } });
 const days = (name: string, description: string) => ({ name, in: "query", required: false, description, schema: { type: "integer", minimum: 1, maximum: 3650 } });
 
-const FILTERS = [
+/** Every search filter, as documented. Exported for the docs page (app/docs/api), which renders it as a table. */
+export const FILTERS = [
   { name: "q", in: "query", required: false, description: "Text match on domain or store name.", schema: { type: "string", maxLength: 100 } },
   list("country", "ISO 3166 alpha-2 codes, e.g. ZA,KE,NG."),
   list("platform", "e.g. Shopify, WooCommerce, Wix. See /filters/platform."),
