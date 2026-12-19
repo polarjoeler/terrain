@@ -2,7 +2,7 @@
  *  (the dashboard sends users without one to /billing to start their trial). */
 
 import { NextResponse } from "next/server";
-import { createMagicToken, originFromRequest } from "@/lib/auth";
+import { createMagicToken, originFromRequest, safeNext } from "@/lib/auth";
 import { sendMagicLink } from "@/lib/email";
 
 export const runtime = "nodejs";
@@ -10,7 +10,7 @@ export const runtime = "nodejs";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export async function POST(req: Request) {
-  let body: { email?: string };
+  let body: { email?: string; next?: string | null };
   try {
     body = await req.json();
   } catch {
@@ -24,7 +24,8 @@ export async function POST(req: Request) {
 
   // Host-aware: a Radar-host login gets a radar.* link and returns to Radar.
   const origin = originFromRequest(req);
-  const url = `${origin}/api/auth/verify?token=${encodeURIComponent(createMagicToken(email))}`;
+  const next = safeNext(body.next);
+  const url = `${origin}/api/auth/verify?token=${encodeURIComponent(createMagicToken(email))}${next ? `&next=${encodeURIComponent(next)}` : ""}`;
 
   let devPreview: string | undefined;
   try {

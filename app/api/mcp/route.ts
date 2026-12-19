@@ -13,12 +13,29 @@ import { openApi, apiError } from "@/lib/api-auth";
 import { hitRateLimit } from "@/lib/api-usage";
 import { buildMcpServer } from "@/lib/mcp-server";
 
+// Browser-based MCP clients need CORS, and must be able to read WWW-Authenticate to find the sign-in
+// flow. Auth is a bearer token, never a cookie, so a wildcard origin exposes nothing.
+const CORS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, GET, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Retry-After",
+};
+function withCors(res: Response): Response {
+  for (const [k, v] of Object.entries(CORS)) res.headers.set(k, v);
+  return res;
+}
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
 export async function POST(req: Request) {
-  const caller = await openApi(req);
+  return withCors(await handle(req));
+}
+
+async function handle(req: Request): Promise<Response> {
+  const caller = await openApi(req, { oauth: true });
   if (!caller.ok) return caller.response;
 
   const rate = await hitRateLimit(caller.keyId);
@@ -39,7 +56,8 @@ export async function POST(req: Request) {
 
 const notAllowed = () =>
   new NextResponse(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed: this server is stateless; use POST." }, id: null }),
-    { status: 405, headers: { Allow: "POST", "Content-Type": "application/json" } });
+    { status: 405, headers: { ...CORS, Allow: "POST", "Content-Type": "application/json" } });
 
 export const GET = notAllowed;
 export const DELETE = notAllowed;
+export const OPTIONS = () => new NextResponse(null, { status: 204, headers: CORS });

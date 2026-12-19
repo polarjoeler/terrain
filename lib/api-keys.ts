@@ -43,17 +43,22 @@ function ensure(): Promise<void> {
 const hashKey = (raw: string) => createHash("sha256").update(raw, "utf8").digest("hex");
 const norm = (email: string) => email.trim().toLowerCase();
 
-function generateKey(): string {
-  // 32 base62 chars ≈ 190 bits. Rejection sampling: 248 = 4 × 62, so bytes ≥ 248 are skipped to keep
-  // every character equally likely.
+/** `n` random base62 characters (≈5.95 bits each). Rejection sampling: 248 = 4 × 62, so bytes ≥ 248
+ *  are skipped to keep every character equally likely. Shared with lib/oauth for its tokens. */
+export function randomBase62(n: number): string {
   let out = "";
-  while (out.length < 32) {
+  while (out.length < n) {
     for (const b of randomBytes(48)) {
       if (b < 248) out += BASE62[b % 62];
-      if (out.length === 32) break;
+      if (out.length === n) break;
     }
   }
-  return KEY_PREFIX + out;
+  return out;
+}
+
+/** 32 base62 chars ≈ 190 bits. */
+function generateKey(): string {
+  return KEY_PREFIX + randomBase62(32);
 }
 
 /* ---- entitlement ---------------------------------------------------------- */

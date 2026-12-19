@@ -24,32 +24,47 @@ export default function McpDocs() {
         </P>
       </header>
 
-      <Toc items={[["setup", "Set up"], ["claude-code", "Claude Code"], ["claude-desktop", "Claude Desktop"], ["cursor", "Cursor"],
+      <Toc items={[["setup", "Set up"], ["connector", "claude.ai & ChatGPT"], ["claude-code", "Claude Code"], ["claude-desktop", "Claude Desktop (key)"], ["cursor", "Cursor"],
         ["vscode", "VS Code"], ["tools", "Tools"], ["examples", "Things to ask"], ["usage", "Contacts & limits"]]} />
 
       <H2 id="setup">Set up</H2>
       <P>
-        MCP access is on the <strong className="text-cream">Partner plan</strong>. Create an API key under{" "}
-        <DocLink href="/account">Account → API keys</DocLink>, then add the server to your assistant with the key as a bearer token:
+        MCP access is on the <strong className="text-cream">Partner plan</strong>. There are two ways to connect, and both reach the same data:
       </P>
+      <Table head={["", "How", "Best for"]} rows={[
+        ["Sign in", "Add the server URL; your app opens Terrain's sign-in and asks you to approve it.", "claude.ai, Claude Desktop, ChatGPT, Claude Code"],
+        ["API key", <span key="k">Create a key under <DocLink href="/account">Account → API keys</DocLink> and send it as a bearer token.</span>, "Cursor, VS Code, scripts, anything without sign-in"],
+      ]} />
       <Table head={["", ""]} rows={[
         ["Server URL", <C key="u">{URL}</C>],
         ["Transport", "Streamable HTTP"],
-        ["Auth header", <C key="a">Authorization: Bearer trn_live_…</C>],
+        ["Auth", <span key="a">OAuth 2.1 sign-in, or <C>Authorization: Bearer trn_live_…</C></span>],
       ]} />
       <P>
-        Treat the key like a password: anyone holding it can use your allowance. Revoke it under Account if it leaks.
-        Connectors that sign in through a browser (claude.ai and ChatGPT custom connectors) aren&apos;t supported yet. They need OAuth, which is coming later.
+        Apps you connect by signing in are listed under Account → Connected apps, where you can disconnect them. Treat an API key like a password:
+        anyone holding it can use your allowance, so revoke it under Account if it leaks.
       </P>
 
-      <H2 id="claude-code">Claude Code</H2>
-      <Code label="Terminal">{`claude mcp add --transport http terrain ${URL} \\
-  --header "Authorization: Bearer trn_live_…"`}</Code>
-      <P>Then run <C>/mcp</C> inside Claude Code to check that <C>terrain</C> is connected.</P>
-
-      <H2 id="claude-desktop">Claude Desktop</H2>
+      <H2 id="connector">claude.ai, Claude Desktop &amp; ChatGPT</H2>
       <P>
-        Add this to <C>claude_desktop_config.json</C> (Settings → Developer → Edit Config) and restart Claude Desktop. It uses{" "}
+        In Claude, open Settings → Connectors → <strong className="text-cream">Add custom connector</strong>, name it Terrain and paste the server URL.
+        Claude opens Terrain in your browser: sign in with your email link, approve the connection, and you&apos;re back in Claude with the tools ready.
+        On a Team or Enterprise workspace an owner may need to add the connector first.
+      </P>
+      <P>
+        In ChatGPT, add a custom connector (developer mode) with the same URL and choose OAuth. The sign-in and approval are the same.
+      </P>
+      <Code>{URL}</Code>
+
+      <H2 id="claude-code">Claude Code</H2>
+      <Code label="Terminal — sign in">{`claude mcp add --transport http terrain ${URL}`}</Code>
+      <P>Then run <C>/mcp</C> inside Claude Code, pick <C>terrain</C> and choose Authenticate to sign in. Or skip the sign-in and use a key:</P>
+      <Code label="Terminal — API key">{`claude mcp add --transport http terrain ${URL} \\
+  --header "Authorization: Bearer trn_live_…"`}</Code>
+
+      <H2 id="claude-desktop">Claude Desktop with an API key</H2>
+      <P>
+        The connector above is simplest. To use a key instead, add this to <C>claude_desktop_config.json</C> (Settings → Developer → Edit Config) and restart Claude Desktop. It uses{" "}
         <C>mcp-remote</C> to connect to a remote server with a header, which needs Node.js installed.
       </P>
       <Code label="claude_desktop_config.json">{`{
