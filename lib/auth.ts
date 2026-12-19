@@ -85,6 +85,17 @@ export function originFromRequest(req: Request): string {
   return process.env.NEXT_PUBLIC_SITE_URL ?? new URL(req.url).origin;
 }
 
+/** A post-login destination we're willing to send someone to: a path on THIS site only. Anything
+ *  else (another host, a protocol-relative "//evil", a backslash trick, control characters) is null,
+ *  so `next` can never become an open redirect. */
+export function safeNext(raw: string | null | undefined): string | null {
+  if (!raw || raw.length > 2000 || !raw.startsWith("/") || raw.startsWith("//") || /[\\\x00-\x1f]/.test(raw)) return null;
+  try {
+    const u = new URL(raw, "https://terrain.invalid");
+    return u.origin === "https://terrain.invalid" ? u.pathname + u.search : null;
+  } catch { return null; }
+}
+
 /** Is this request on the Radar host? (drives Radar-branded login + redirects) */
 export function isRadarHost(req: Request): boolean {
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "";

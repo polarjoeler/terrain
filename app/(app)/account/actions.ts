@@ -7,6 +7,7 @@ import { normaliseSeats, setSeatQuantity } from "@/lib/stripe";
 import { planOf } from "@/lib/plans";
 import { seatRoster } from "@/lib/seats";
 import { apiEntitlement, createApiKey, revokeApiKey, type ApiKeyInfo } from "@/lib/api-keys";
+import { revokeConnectedApp } from "@/lib/oauth";
 
 type Result = { ok: true } | { ok: false; error: string };
 
@@ -127,5 +128,17 @@ export async function revokeApiKeyAction(id: string): Promise<Result> {
     return (await revokeApiKey(email, id)) ? { ok: true } : { ok: false, error: "That key was already revoked." };
   } catch {
     return { ok: false, error: "Couldn't revoke — please try again." };
+  }
+}
+
+/** Disconnect an app connected over OAuth (claude.ai, ChatGPT, …). Not entitlement-gated, for the
+ *  same reason as revoking a key. */
+export async function revokeConnectedAppAction(id: string): Promise<Result> {
+  const email = await currentUser();
+  if (!email) return { ok: false, error: "Please sign in again." };
+  try {
+    return (await revokeConnectedApp(email, id)) ? { ok: true } : { ok: false, error: "That app was already disconnected." };
+  } catch {
+    return { ok: false, error: "Couldn't disconnect — please try again." };
   }
 }

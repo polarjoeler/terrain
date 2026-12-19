@@ -4,7 +4,8 @@ import { useState } from "react";
 import Link from "next/link";
 import { Wordmark } from "@/app/components/logo";
 
-export function LoginForm({ radar = false }: { radar?: boolean }) {
+export function LoginForm({ radar = false, next = null }: { radar?: boolean; next?: string | null }) {
+  const connecting = next?.startsWith("/oauth/") ?? false;
   const [email, setEmail] = useState("");
   const [state, setState] = useState<"idle" | "sending" | "sent" | "error">("idle");
   const [message, setMessage] = useState("");
@@ -18,7 +19,7 @@ export function LoginForm({ radar = false }: { radar?: boolean }) {
       const res = await fetch("/api/auth/request", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email, next }),
       });
       const json = await res.json();
       if (!res.ok) {
@@ -75,7 +76,9 @@ export function LoginForm({ radar = false }: { radar?: boolean }) {
           <>
             <h1 className="font-display text-3xl">Sign in to {radar ? "Radar" : "Terrain"}</h1>
             <p className={`mt-3 text-sm ${radar ? "text-cream/60" : "text-ink/60"}`}>
-              {radar
+              {connecting
+                ? "We'll email you a link — no password needed. Open it in this browser and you'll come straight back to finish connecting your app."
+                : radar
                 ? "We'll email you a link — no password needed. Sign in to see who's copying your catalogue and manage your brand protection."
                 : "We'll email you a link — no password needed. New here? You'll start your 1-week free trial after a quick card check."}
             </p>

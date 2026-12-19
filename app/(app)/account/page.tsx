@@ -5,6 +5,8 @@ import { getSubscriber, orgSeats, usageFor } from "@/lib/subscriptions";
 import { AccountSettings } from "./account-settings";
 import { ApiKeysPanel } from "./api-keys-panel";
 import { apiEntitlement, listApiKeys } from "@/lib/api-keys";
+import { listConnectedApps } from "@/lib/oauth";
+import { ConnectedAppsPanel } from "./connected-apps-panel";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Terrain — Account & workspace" };
@@ -48,6 +50,7 @@ export default async function AccountPage() {
   // so a seat that dropped off Partner can see and revoke what it left behind.
   const apiEnt = apiEntitlement(sub, isAdmin(email));
   const apiKeys = await listApiKeys(email).catch(() => []);
+  const connected = await listConnectedApps(email).catch(() => []);
   const api = apiEnt.allowed
     ? { allowed: true as const, keys: apiKeys }
     : { allowed: false as const, reason: apiEnt.reason, upgrade: apiEnt.upgrade, keys: apiKeys };
@@ -58,6 +61,11 @@ export default async function AccountPage() {
       <div className="mx-auto mt-5 max-w-3xl">
         <ApiKeysPanel api={api} />
       </div>
+      {connected.length > 0 && (
+        <div className="mx-auto mt-5 max-w-3xl">
+          <ConnectedAppsPanel apps={connected} />
+        </div>
+      )}
     </>
   );
 }

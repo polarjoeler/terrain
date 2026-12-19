@@ -537,3 +537,26 @@ CREATE TABLE IF NOT EXISTS api_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_api_requests_owner_at ON api_requests(owner_email, at DESC);
 CREATE INDEX IF NOT EXISTS idx_api_requests_at ON api_requests(at DESC);
+
+-- OAuth for MCP connectors (claude.ai, ChatGPT…). lib/oauth.ts carries the same DDL. Codes and
+-- tokens are stored as SHA-256 only.
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY, secret_hash TEXT, client_name TEXT NOT NULL,
+  redirect_uris TEXT[] NOT NULL, auth_method TEXT NOT NULL DEFAULT 'none',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, owner_email TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, resource TEXT,
+  expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS oauth_grants (
+  id TEXT PRIMARY KEY, client_id TEXT NOT NULL, owner_email TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), last_used_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_owner ON oauth_grants(owner_email);
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  token_hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL, kind TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens(grant_id);

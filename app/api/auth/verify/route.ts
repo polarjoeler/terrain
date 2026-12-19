@@ -2,7 +2,7 @@
 
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { redeemMagicToken, startSession, originFromRequest } from "@/lib/auth";
+import { redeemMagicToken, startSession, originFromRequest, safeNext } from "@/lib/auth";
 import { recordLogin, ipOf } from "@/lib/sessions";
 import { ONBOARDING_SKIP_COOKIE, hasCompletedOnboarding } from "@/lib/profile";
 import { grantTrial } from "@/lib/subscriptions";
@@ -54,6 +54,9 @@ export async function GET(req: Request) {
   // otherwise the screen only exists behind a link most people never click. Skippable: once they
   // choose "skip for now" the cookie stops the diversion, so this asks once rather than every visit.
   // Wrapped: the session cookie is already set, so nothing here may be allowed to break sign-in.
+  // A sign-in started from somewhere specific (connecting an app over OAuth) goes back there.
+  const next = safeNext(url.searchParams.get("next"));
+  if (next) return NextResponse.redirect(`${origin}${next}`);
   let dest = "/dashboard";
   try {
     const skipped = (await cookies()).get(ONBOARDING_SKIP_COOKIE)?.value === "1";
