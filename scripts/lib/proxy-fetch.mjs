@@ -129,6 +129,9 @@ export function fetchText(url, opts = {}) {
             headers: { "User-Agent": ua, "Accept-Language": "en", Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Encoding": ACCEPT_ENCODING, ...extra },
             agent: u.protocol === "http:" ? undefined : agentFor(proxy),
             servername: u.hostname,
+            // Optional resolver (crux-sweep passes one that asks 8.8.8.8/1.1.1.1 directly: Lucy's system
+            // resolver takes 4-5s per fresh name under parallel load, which failed ~35% of fetches, 2026-12-01).
+            ...(opts.lookup ? { lookup: opts.lookup } : {}),
           },
       (res) => {
         const loc = res.headers.location;

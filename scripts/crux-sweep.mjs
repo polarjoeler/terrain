@@ -24,6 +24,9 @@
  *             resolve is dead. Everything else gets ONE homepage GET (capped at 128KB, our normal UA,
  *             no retries past one redirect chain) through lib/storefront-classify.mjs.
  *
+ * The page that proved a store is a store also says what it runs, so theme, add-ons, tools and an email
+ * are saved from it (up to the 128KB we read). Before 2026-12-21 they were thrown away.
+ *
  * Stores land published=false, source='crux-sweep', with crux_rank and the country above, exactly
  * like every bulk import. confirm-other-cms treats 'crux-sweep' like 'crux-ranked' (country and
  * platform need evidence before anything publishes), and WooCommerce rows flow into woo-checkout,
@@ -35,6 +38,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import readline from "node:readline";
 import { createGunzip } from "node:zlib";
 import { Resolver } from "node:dns/promises";
@@ -42,6 +46,8 @@ import postgres from "postgres";
 import { fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { classify, nonStoreDomain } from "./lib/storefront-classify.mjs";
 import { loadHostedPlatforms, matchHosted } from "./lib/hosted-platforms.mjs";
+import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
+import { homepageEmail } from "./lib/store-email.mjs";
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -140,6 +146,15 @@ async function build() {
   console.log(`✓ ${outRows.length.toLocaleString()} candidates → ${out}  (already held ${held.toLocaleString()} · blocklisted ${blocked.toLocaleString()} · Africa ${africa.toLocaleString()} first)`);
 }
 
+/** What the homepage says the store runs, as column values. All null for a store named by DNS alone. */
+export function stackOf(html, platform, domain) {
+  const none = { theme: null, plugins: null, tech: null, subs: null, signals: null, apps: null, email: null };
+  if (!html) return none;
+  const m = mergeStack({ apps: null, app_signals: null }, readStack(html, { platform, domain }));
+  return { theme: m.theme, plugins: joinOrNull(m.plugins), tech: joinOrNull(m.technologies), subs: joinOrNull(m.subscription_tools),
+    signals: joinOrNull(m.app_signals), apps: m.apps ?? null, email: homepageEmail(html, domain) };
+}
+
 /* ---- sweep ---------------------------------------------------------------------------------- */
 async function sweep() {
   const IN = arg("--in");
@@ -176,10 +191,15 @@ async function sweep() {
       const col = (k) => b.map((x) => x[k]);
       // A dropped line also drops the DB connection: wait it out instead of losing the run.
       const insert = () => sql`
-        INSERT INTO imported_stores (domain, country, country_source, platform, hosting_provider, published, source, crux_rank, crux_rank_month, payments, discovered_at)
-        SELECT d, nullif(c, ''), cs, p, nullif(h, ''), false, 'crux-sweep', r, ${MONTH}, nullif(pay, ''), now()
+        INSERT INTO imported_stores (domain, country, country_source, platform, hosting_provider, published, source, crux_rank, crux_rank_month, payments,
+                                     theme, plugins, technologies, subscription_tools, app_signals, apps, email, discovered_at)
+        SELECT d, nullif(c, ''), cs, p, nullif(h, ''), false, 'crux-sweep', r, ${MONTH}, nullif(pay, ''),
+               theme, plugins, tech, subs, signals, apps, email, now()
           FROM unnest(${col("domain")}::text[], ${col("cc")}::text[], ${col("csrc")}::text[], ${col("platform")}::text[],
-                      ${col("host")}::text[], ${col("rank")}::int[], ${col("pay")}::text[]) AS t(d, c, cs, p, h, r, pay)
+                      ${col("host")}::text[], ${col("rank")}::int[], ${col("pay")}::text[],
+                      ${col("theme")}::text[], ${col("plugins")}::text[], ${col("tech")}::text[], ${col("subs")}::text[],
+                      ${col("signals")}::text[], ${col("apps")}::text[], ${col("email")}::text[])
+            AS t(d, c, cs, p, h, r, pay, theme, plugins, tech, subs, signals, apps, email)
         ON CONFLICT (domain) DO NOTHING`;
       let r;
       for (let attempt = 1; ; attempt++) {
@@ -197,17 +217,28 @@ async function sweep() {
   let stopping = false;
   for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { if (!stopping) { stopping = true; console.log(`\n${sig}: finishing in-flight sites and writing results…`); } });
 
-  // Stream the candidate file instead of holding millions of rows.
-  const rl = readline.createInterface({ input: fs.createReadStream(IN), crlfDelay: Infinity });
-  const it = rl[Symbol.asyncIterator]();
+  // Stream the candidate file instead of holding millions of rows. Two passes: fresh sites first,
+  // then the first-strike "unreachable" pool. That pool (~308k by 12-01) genuinely fails ~45% of the
+  // time (403/429/timeouts); taken first, it tripped the adaptive backoff down to 2 workers and the
+  // sweep sat on it for days before reaching a single new site.
+  const open = () => readline.createInterface({ input: fs.createReadStream(IN), crlfDelay: Infinity })[Symbol.asyncIterator]();
+  let it = open(), pass = 1;
   let taken = 0;
   const next = async () => {
     for (;;) {
       if (stopping || (LIMIT && taken >= LIMIT)) return null;
       const { value, done: end } = await it.next();
-      if (end) return null;
+      if (end) {
+        if (pass === 1 && missedOnce.size) {
+          pass = 2; it = open();
+          console.log(`  fresh pass done: retrying ${missedOnce.size.toLocaleString()} first-strike unreachable sites`);
+          continue;
+        }
+        return null;
+      }
       const [domain, origin, rank, cc, csrc] = value.split("\t");
       if (!domain || done.has(domain)) continue;
+      if (pass === 1 ? missedOnce.has(domain) : !missedOnce.has(domain)) continue;
       taken++;
       return { domain, origin, rank: Number(rank), cc, csrc };
     }
@@ -217,8 +248,8 @@ async function sweep() {
 
   const t0 = Date.now();
   const record = (c, v, extra = {}) => { lines.push(JSON.stringify({ d: c.domain, v, ...extra })); };
-  const keep = (c, platform, how, pay = "", host = "") => {
-    pending.push({ domain: c.domain, cc: c.cc, csrc: c.csrc, platform, host, rank: c.rank, pay });
+  const keep = (c, platform, how, pay = "", host = "", html = "") => {
+    pending.push({ domain: c.domain, cc: c.cc, csrc: c.csrc, platform, host, rank: c.rank, pay, ...stackOf(html, platform, c.domain) });
     byPlat.set(platform, (byPlat.get(platform) || 0) + 1);
     if (DRY && pending.length <= 60) console.log(`  ✓ ${c.domain.padEnd(38)} ${platform.padEnd(14)} ${how}  ${c.cc || "-"} (${c.csrc}) rank ${c.rank}`);
   };
@@ -242,6 +273,9 @@ async function sweep() {
   const worker = async (w) => {
     const dns = new Resolver({ timeout: 3000, tries: 2 });
     dns.setServers(w % 2 ? ["1.1.1.1", "8.8.8.8"] : ["8.8.8.8", "1.1.1.1"]);
+    // Fetch through the same public resolver: the system one (router or Tailscale) takes 4-5s per fresh
+    // name at this parallelism and getaddrinfo gives up, so ~35% of live sites read as unreachable (12-01).
+    const lookup = (h, o, cb) => { dns.resolve4(h).then((a) => a.length ? (o && o.all ? cb(null, a.map((x) => ({ address: x, family: 4 }))) : cb(null, a[0], 4)) : cb(Object.assign(new Error("ENOTFOUND " + h), { code: "ENOTFOUND" })), cb); };
     for (;;) {
       while (!exhausted && !stopping && (Date.now() < pauseUntil || w >= active)) await new Promise((r) => setTimeout(r, 2000));
       const c = await take();
@@ -258,7 +292,7 @@ async function sweep() {
         // A store on that platform, named by DNS alone (the evidence confirm-other-cms looks for).
         st.dnsStore++; keep(c, hosted.name, "dns", "", hosted.name); record(c, "store", { p: hosted.name, how: "dns" });
       } else {
-        const r = await fetchText(c.origin + "/", { timeoutMs: 12000, maxBytes: MAX_BYTES, redirects: 3 });
+        const r = await fetchText(c.origin + "/", { timeoutMs: 12000, maxBytes: MAX_BYTES, redirects: 3, lookup });
         noteFetch(!r);
         if (!r) { st.net++; record(c, "unreachable"); }
         else if (r.status === 429) { st.throttled++; }      // not recorded: next run retries it
@@ -269,7 +303,7 @@ async function sweep() {
           if (v.verdict === "store" || v.verdict === "custom") {
             v.verdict === "custom" ? st.custom++ : st.store++;
             // A builder named by DNS stays the platform's evidence for confirm-other-cms.
-            keep(c, v.platform, "http", v.gateways.join("; "), hosted && hosted.name === v.platform ? hosted.name : "");
+            keep(c, v.platform, "http", v.gateways.join("; "), hosted && hosted.name === v.platform ? hosted.name : "", r.text);
             record(c, v.verdict, { p: v.platform });
           } else { st.notStore++; record(c, "not_store", hosted ? { p: hosted.name } : {}); }
         }
@@ -295,4 +329,4 @@ async function sweep() {
   console.log("by platform:", [...byPlat.entries()].sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p}=${n}`).join(", ") || "(none)");
 }
 
-(has("--build") ? build() : sweep()).catch((e) => { console.error("crux-sweep failed:", e.message); process.exit(1); });
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) (has("--build") ? build() : sweep()).catch((e) => { console.error("crux-sweep failed:", e.message); process.exit(1); });
