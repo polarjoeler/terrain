@@ -81,7 +81,9 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   REMAIN=$(remaining focus)
   echo "focus backlog (probe capped at $(( FLOOR + 1 ))): ${REMAIN:-?}"
   [ "${REMAIN:-0}" -ge 0 ] && [ "${REMAIN:-0}" -lt "$FLOOR" ] && { echo "→ focus drained"; break; }
-  node --env-file=.env.local scripts/ai-enrich.mjs --all --country "$FOCUS" --limit "$BATCH" || { echo "!! focus batch failed"; sleep 30; }
+  node --env-file=.env.local scripts/ai-enrich.mjs --all --country "$FOCUS" --limit "$BATCH"; RC=$?
+  [ "$RC" -eq 3 ] && { echo "→ focus: only stores waiting for another try are left"; break; }   # REMAIN still counts those
+  [ "$RC" -ne 0 ] && { echo "!! focus batch failed"; sleep 30; }
 done
 
 # ---- Phase 2: spend remaining time budget on GLOBAL gaps ----
@@ -89,7 +91,9 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   REMAIN=$(remaining global)
   echo "global backlog (probe capped at $(( FLOOR + 1 ))): ${REMAIN:-?}"
   [ "${REMAIN:-0}" -ge 0 ] && [ "${REMAIN:-0}" -lt "$FLOOR" ] && { echo "→ global drained"; break; }
-  node --env-file=.env.local scripts/ai-enrich.mjs --all --limit "$BATCH" || { echo "!! global batch failed"; sleep 30; }
+  node --env-file=.env.local scripts/ai-enrich.mjs --all --limit "$BATCH"; RC=$?
+  [ "$RC" -eq 3 ] && { echo "→ global: only stores waiting for another try are left"; break; }   # REMAIN still counts those
+  [ "$RC" -ne 0 ] && { echo "!! global batch failed"; sleep 30; }
 done
 
 node --env-file=.env.local scripts/heartbeat.mjs ai-enrich "idle — done" >/dev/null 2>&1 || true
