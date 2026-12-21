@@ -22,6 +22,8 @@ import postgres from "postgres";
 import { workReady } from "./lib/work-ready.mjs";
 import { homepageEmail } from "./lib/store-email.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
+import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
+import { retryLedger } from "./lib/retry-ledger.mjs";
 
 // LLM backend. LOCAL-FIRST: if LOCAL_LLM_URL is set (an OpenAI-compatible endpoint, e.g. Ollama's
 // http://localhost:11434/v1), enrichment runs there at $0. The paid Anthropic API is used ONLY when
@@ -57,12 +59,18 @@ const TAXONOMY = [
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 const clean = (d) => d.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/^www\./, "");
 
-async function get(url, ms = 8000) {
-  try {
-    const r = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(ms) });
-    return r.ok ? r : null;
-  } catch { return null; }
-}
+// Pages go through the Webshare fleet the cron names in STORE_PROBE_PROXY_FILE. Until 2026-12-21 the
+// variable was exported but never read here: every fetch left on Rex's own line, Shopify answered 429,
+// and ~87% of new Shopify stores were stamped done with nothing saved (14 of 15 direct requests were
+// refused; 131 of 150 of the same stores opened through the fleet). No file = direct, as before.
+const PROXIES = loadProxies();
+const get = async (url, maxBytes) => {
+  const once = () => fetchText(url, { proxy: pickProxy(PROXIES), timeoutMs: PROXIES.length ? 15000 : 8000, maxBytes, ua: UA });
+  return (await once()) ?? (PROXIES.length ? await once() : null);   // a null is usually a dead proxy
+};
+// "Try again later" as opposed to an answer: rate-limited, a server error, or nothing at all.
+const isTransient = (r) => !r || r.status === 429 || r.status >= 500;
+const LEDGER = retryLedger(process.env.AI_ENRICH_LEDGER || "logs/ai-enrich-retry.json");
 
 const SOCIALS = {
   instagram: /(?:instagram\.com)\/([A-Za-z0-9_.]+)/i,
@@ -81,13 +89,18 @@ function extractSocials(html) {
   return out;
 }
 
-async function gather(domain) {
+async function gather(domain, platform) {
   const d = clean(domain);
-  const pj = await get(`https://${d}/products.json?limit=250`);
+  // Homepage first: if it doesn't open there is nothing to describe, and the catalogue isn't fetched.
+  const home = await get(`https://${d}/`, 1_500_000);
+  if (isTransient(home)) return { domain: d, retry: true };
   let types = new Set(), titles = [], nProducts = 0;
-  if (pj) {
+  // Only Shopify serves /products.json. 50 products are plenty: we read their types and 8 titles.
+  const pj = home.status === 200 && ["", "shopify"].includes((platform || "").toLowerCase())
+    ? await get(`https://${d}/products.json?limit=50`, 5_000_000) : null;
+  if (pj?.status === 200) {
     try {
-      const items = (await pj.json()).products || [];
+      const items = JSON.parse(pj.text).products || [];
       nProducts = items.length;
       for (const p of items) {
         if (p.product_type) types.add(p.product_type);
@@ -95,10 +108,9 @@ async function gather(domain) {
       }
     } catch { /* ignore */ }
   }
-  const home = await get(`https://${d}`);
   let title = "", metaDesc = "", socials = {}, email = null, html = "";
-  if (home) {
-    html = await home.text().catch(() => "");
+  if (home.status === 200) {
+    html = home.text;
     title = (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim().slice(0, 160);
     metaDesc = (html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)/i)?.[1]
       || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)/i)?.[1]
@@ -193,7 +205,13 @@ function stackSet(sql, row, html) {
 let STACK_COLS = false;
 
 async function processStore(sql, row) {
-  const g = await gather(row.domain);
+  const g = await gather(row.domain, row.platform);
+  if (g.retry) {
+    if (DRY) { console.log(`~ ${g.domain}  didn't open`); return { ai: 0, retry: 1 }; }
+    if (LEDGER.fail(row.domain)) await sql`UPDATE imported_stores SET ai_enriched_at = now() WHERE domain = ${row.domain}`;
+    return { ai: 0, retry: 1 };
+  }
+  LEDGER.clear(row.domain);
   let category = null, description = null;
   if (!DRY && !lowInfo(g)) {
     try { ({ category, description } = await askLLM(g)); }
@@ -243,11 +261,13 @@ async function main() {
     }
     STACK_COLS = !process.env.AI_ENRICH_NO_STACK && (await sql`SELECT 1 FROM information_schema.columns
       WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
-    const COLS = sql`i.domain ${STACK_COLS ? sql`, i.platform, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
+    const COLS = sql`i.domain, i.platform ${STACK_COLS ? sql`, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
+    const WAITING = LEDGER.waiting();   // failed to open in the last 20h: not again yet
     const DUE = sql`i.published
         AND (i.live_status IS NULL OR i.live_status NOT IN ('dead', 'migrated'))
         AND i.ai_enriched_at IS NULL
         AND (i.category IS NULL OR i.description IS NULL)
+        ${WAITING.length ? sql`AND NOT (i.domain = ANY(${WAITING}))` : sql``}
         ${COUNTRIES ? sql`AND UPPER(i.country) = ANY(${COUNTRIES})` : sql``}`;
     // Prioritise FRESH discoveries: value-ordering (estimated_monthly_sales DESC) left new no-revenue
     // stores bare (category/email near 0% on this week's stores), so newest first (discovered_at DESC).
@@ -266,23 +286,28 @@ async function main() {
       : await sql`SELECT ${COLS} FROM imported_stores i WHERE ${DUE}
         ORDER BY i.discovered_at DESC NULLS LAST ${LIMIT ? sql`LIMIT ${LIMIT}` : sql``}`;
 
-    if (!rows.length) { console.log("Nothing to enrich — all live stores already have category + description."); return; }
-    console.log(`Enriching ${rows.length} store(s)${DRY ? " [DRY]" : ""} at concurrency ${CONCURRENCY}…\n`);
+    if (!rows.length) {
+      console.log(`Nothing to enrich${WAITING.length ? ` (${WAITING.length} waiting for another try)` : " — all live stores already have category + description"}.`);
+      if (WAITING.length) process.exitCode = 3;   // tells the cron's loop to stop instead of asking again at once
+      return;
+    }
+    console.log(`Enriching ${rows.length} store(s)${DRY ? " [DRY]" : ""} at concurrency ${CONCURRENCY}, ${PROXIES.length ? `${PROXIES.length} proxies` : "direct"}…\n`);
 
     // A worker pool, not lockstep batches: each worker takes the next store as soon as it finishes,
     // so one slow site no longer holds up the stores beside it.
-    let done = 0, aiCount = 0, next = 0;
+    let done = 0, aiCount = 0, next = 0, retry = 0;
     const worker = async () => {
       while (next < rows.length) {
         const r = rows[next++];
         const res = await processStore(sql, r).catch((e) => { console.log(`  ! ${r.domain}: ${e.message}`); return { ai: 0 }; });
-        done++; aiCount += res.ai;
+        done++; aiCount += res.ai; retry += res.retry ?? 0;
+        if (!DRY && done % 200 === 0) LEDGER.save();
         if (done % 25 === 0 || done === rows.length) console.log(`— ${done}/${rows.length} (${aiCount} categorised)`);
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, rows.length) }, worker));
-    console.log(`\nDone. ${done} processed, ${aiCount} categorised via AI.`);
-  } finally { await sql.end(); }
+    console.log(`\nDone. ${done} processed, ${aiCount} categorised via AI, ${retry} didn't open (${LEDGER.size()} kept for another try).`);
+  } finally { if (!DRY) LEDGER.save(); closeAgents(); await sql.end(); }
 }
 
 main().catch((e) => { console.error("failed:", e.message); process.exit(1); });
