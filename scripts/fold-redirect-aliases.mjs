@@ -81,7 +81,10 @@ const SFX2 = /\.(co|com|org|net|ac|gov|edu|or|ne|go|sch|mil|info|biz|ltd|plc)\.[
 const apex = (h) => { const p = h.replace(/^www\./, "").split("."); return p.slice(SFX2.test(h) ? -3 : -2).join("."); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const sql = postgres(process.env.DATABASE_URL, { max: 1, idle_timeout: 20, connect_timeout: 30 });
+// prepare:false is required: DATABASE_URL is the transaction pooler, so a statement prepared on one
+// connection may not exist on the next. The 2026-12-20 run died on that ("prepared statement … does
+// not exist") after folding 4 of the 110 spare domains it had found.
+const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: 1, idle_timeout: 20, connect_timeout: 30 });
 
 function loadState() {
   try { return existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {}; } catch { return {}; }
