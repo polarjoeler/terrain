@@ -101,6 +101,7 @@ const MAX_FETCHES = Number(arg("--max-fetches", 8));       // per store, homepag
 const DELAY_MS = Number(arg("--delay-ms", 1200));          // pause between a store's own page fetches
 const DOMAINS = (arg("--domains", "") || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 const MARKETS = "AO,BW,CI,CM,DZ,EG,ET,GH,KE,LS,LY,MA,MU,MW,MZ,NA,NG,RW,SN,SO,SZ,TN,TZ,UG,ZA,ZM,ZW,JP".split(",");
+const FIRST = ["ZA", "KE", "NG"];   // crawled before the rest of MARKETS
 const countries = (arg("--country", "") || "").split(",").map((c) => c.trim().toUpperCase()).filter(Boolean);
 
 const LOCAL_LLM_URL = process.env.LOCAL_LLM_URL || "";
@@ -949,7 +950,10 @@ async function main() {
           AND (contact_claimed_at IS NULL OR contact_claimed_at < now() - ${CLAIM_TTL}::interval)
         -- Worst-first by value: the stores a customer is most likely to pitch, and the ones where a
         -- generic-only contact costs us the most, get a named contact earliest.
-        ORDER BY ${SAMPLE ? sql`random()` : sql`(contact_type IS NULL) DESC, ${sizeOrder}`}
+        -- ZA, KE and NG come before the other markets. Ranked by size alone, their long tail waited behind
+        -- every sized store in 24 other countries: 37 of ~6,400 Shopify crawls in five days (2026-12-21),
+        -- with ~12,600 never crawled.
+        ORDER BY ${SAMPLE ? sql`random()` : sql`(contact_type IS NULL) DESC, (UPPER(country) = ANY(${FIRST})) DESC, ${sizeOrder}`}
         LIMIT ${LIMIT}
         FOR UPDATE SKIP LOCKED
           ) c
