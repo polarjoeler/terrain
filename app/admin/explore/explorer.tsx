@@ -11,12 +11,13 @@ import { bandTone, REVENUE_BANDS, bandDisplay, floorBand, type RevenueBand } fro
 // Value import from a LEAF module, never from lib/browse.ts: this is a client component and
 // that module pulls in postgres, which fails the bundle (tsc cannot see it; the build can).
 import { ROW_CAP } from "@/lib/browse-limits";
+import { openingSort } from "@/lib/opening-sort";
 import type { BrowseResult, BrowseFilters, Facet as FacetData } from "@/lib/browse";
 import { browse } from "./browse-action";
 import { LeadDrawer } from "./lead-drawer";
 
 const PAGE = 60;
-// "new" surfaces freshly-discovered stores first (the primary driver) — see lib/browse.ts ORDER.
+// Opens on "score" (best leads first) unless the view is about what's new — see lib/opening-sort.ts.
 type SortKey = "new" | "score" | "sales" | "sales_asc" | "name" | "name_desc" | "traffic" | "catalog";
 
 // Recency = how recently WE first tracked the store (discoveredAt), so "new this
@@ -273,7 +274,7 @@ export function Explorer({ initialData, initial, showStats, usage: usageProp }: 
   const [group, setGroup] = useState<{ id: string; label: string } | null>(initial?.group ? { id: initial.group, label: initial.groupLabel ?? "this group" } : null);
   const [recency, setRecency] = useState<RecencyKey>(initial?.recency ?? "");
   const [launched, setLaunched] = useState<LaunchKey>(initial?.launched ?? "");
-  const [sort, setSort] = useState<SortKey>((initial?.sort as SortKey) ?? "new");
+  const [sort, setSort] = useState<SortKey>(openingSort(initial) as SortKey);
   const changeSort = (k: SortKey) => { setSort(k); setLimit(PAGE); };
   const [limit, setLimit] = useState(PAGE);
   const [selected, setSelected] = useState<string | null>(null); // domain open in the detail drawer
@@ -536,7 +537,7 @@ export function Explorer({ initialData, initial, showStats, usage: usageProp }: 
       recency: recency || undefined, launched: launched || undefined, noPayment: noPaymentOnly || undefined,
       grouped: groupedOnly || undefined, group: group?.id, groupLabel: group?.label,
       emailProvider: arr(emailProvider), dnsTool: arr(dnsTool), notTrading: arr(notTrading), hideNotTrading: hideNotTrading || undefined,
-      sort: sort !== "new" ? sort : undefined,
+      sort,   // always stored: a list keeps its order if the default changes again
     };
   };
   const [saving, setSaving] = useState(false);
@@ -736,8 +737,8 @@ export function Explorer({ initialData, initial, showStats, usage: usageProp }: 
           <input value={q} onChange={(e) => { setQ(e.target.value); setLimit(PAGE); }} placeholder="Search domain or store…"
             className="w-72 rounded-full border border-cream/15 bg-transparent px-4 py-2 text-sm text-cream outline-none placeholder:text-cream/35 focus:border-cream/50" />
           <select value={sort} onChange={(e) => changeSort(e.target.value as SortKey)} className="rounded-full border border-cream/15 bg-transparent px-3 py-2 text-sm text-cream outline-none">
+            <option value="score" className="text-ink">Sort: Best leads first</option>
             <option value="new" className="text-ink">Sort: Newest first</option>
-            <option value="score" className="text-ink">Sort: Lead Fit Score</option>
             <option value="sales" className="text-ink">Sort: Revenue (high → low)</option>
             <option value="sales_asc" className="text-ink">Sort: Revenue (low → high)</option>
             <option value="traffic" className="text-ink">Sort: Traffic (highest first)</option>

@@ -819,6 +819,41 @@ export async function cachedAggregate(f: BrowseFilters): Promise<AggParsed | nul
   return A;
 }
 
+/* ── The first pages of the default view ───────────────────────────────────────
+ * Leads opens on "Best leads first". Ranking a whole market set means reading every visible store: ~3.5s
+ * when the table is in memory, ~50s when it isn't (2026-12-23), too slow for the page people land on. The
+ * ranking is the same for everyone on a plan and barely moves within an hour, so its top TOP_N domains are
+ * kept in browse_cache, rebuilt hourly on Rex (refreshTopLists, via build-browse-rollup.ts; the web refresh
+ * stops at 60s) and by any reader who finds none. Only the ranking is kept: every shown value is still read live, by primary key. */
+const TOP_N = 300;
+const topKey = (f: BrowseFilters) => `top:score:${aggKey(f)}`;
+/** Views the kept ranking may answer: best-first, narrowed by country/platform at most. */
+export function usesTopList(f: BrowseFilters, limit: number, offset: number): boolean {
+  if (f.sort !== "score" || offset + limit > TOP_N) return false;
+  const { sort: _s, limit: _l, offset: _o, refresh: _r, country: _c, platform: _p, planPlatforms: _pp, ...rest } = f;
+  return Object.values(rest).every((v) => v === undefined || v === false || v === "" || (Array.isArray(v) && !v.length));
+}
+async function topDomains(sql: ReturnType<typeof db>, f: BrowseFilters, side: SideTables): Promise<string[]> {
+  const key = topKey(f);
+  if (!f.refresh) {
+    const [row] = await sql<{ data: string[] }[]>`
+      SELECT data FROM browse_cache WHERE key = ${key} AND updated_at > now() - ${BROWSE_CACHE_TTL}::interval`.catch(() => []);
+    if (Array.isArray(row?.data)) return row.data;
+  }
+  const picked = (await rowPickQuery(sql, f, side, "store_browse", VISIBLE_MARKETS, sql.unsafe(ORDER.score), TOP_N, 0)).map((r) => r.domain);
+  await sql`INSERT INTO browse_cache (key, data, updated_at) VALUES (${key}, ${sql.json(picked)}, now())
+    ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`.catch(() => {});
+  return picked;
+}
+
+/** Rebuild the kept rankings for the views people open on: every platform, and the Shopify-only plans. */
+export async function refreshTopLists(): Promise<number> {
+  if (!(await slimReady())) return 0;
+  const sql = db(), side = await sideTables();
+  for (const planPlatforms of [undefined, ["Shopify"]]) await topDomains(sql, { planPlatforms, refresh: true }, side);
+  return 2;
+}
+
 /** The row page's domain pick on the slim table: the same WHERE and ORDER as the full row query. */
 export function rowPickQuery(sql: ReturnType<typeof db>, f: BrowseFilters, side: SideTables, src: Src, markets: readonly string[], order: ReturnType<typeof sql.unsafe>, limit: number, offset: number) {
   const launchSel = sql.unsafe(
@@ -899,8 +934,11 @@ export async function browseQuery(f: BrowseFilters = {}): Promise<BrowseResult> 
   const legacyRows = () => display(where, sql`ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}`);
   if (await slimReady()) {
     try {
-      const picked = (await rowPickQuery(sql, f, side, "store_browse", VISIBLE_MARKETS, order, limit, offset)).map((r) => r.domain as string);
-      const got = picked.length ? await display(sql`domain = ANY(${picked})`, sql``) : [];
+      const kept = usesTopList(f, limit, offset);
+      const picked = kept ? (await topDomains(sql, f, side)).slice(offset, offset + limit)
+        : (await rowPickQuery(sql, f, side, "store_browse", VISIBLE_MARKETS, order, limit, offset)).map((r) => r.domain as string);
+      // A kept ranking can name a store that has died or been hidden since, so the view's rules are re-applied.
+      const got = picked.length ? await display(kept ? sql`domain = ANY(${picked}) AND ${where}` : sql`domain = ANY(${picked})`, sql``) : [];
       const at = new Map(picked.map((d, i) => [d, i]));
       rows = got.sort((a, b) => (at.get(a.domain as string) ?? 0) - (at.get(b.domain as string) ?? 0));
     } catch (e) {

@@ -24,11 +24,13 @@
 import { usdExpr, revExpr } from "./fx.ts";
 
 export function scoreExpr(): string {
+  // log() on float8, not log(10, x) on numeric: the same scores (0 of 58,597 ZA/KE Shopify stores differed,
+  // 2026-12-23), a third of the time over the 168k-row default view.
   const usd = revExpr();   // ballpark-first (modeled CrUX ladder), vendor estimate as fallback
   const aov = usdExpr("avg_product_price");
   return `LEAST(100, GREATEST(1, (
       GREATEST(
-        LEAST(42, (log(10, GREATEST(${usd}, 0) + 1) / 7.0) * 42),
+        LEAST(42, (log((GREATEST(${usd}, 0) + 1)::float8) / 7.0) * 42),
         CASE lower(activity_tier) WHEN 'selling' THEN 36 WHEN 'active' THEN 26 WHEN 'dormant' THEN 10 ELSE 0 END,
         LEAST(42, COALESCE(activity_score, 0) / 100.0 * 42),
         CASE  -- traffic: CrUX rank bucket → value (see header; tracks P(>=$10k/mo | bucket))
@@ -43,8 +45,8 @@ export function scoreExpr(): string {
       )
       + CASE WHEN email IS NOT NULL AND email <> '' THEN 16 ELSE 0 END
       + CASE WHEN socials IS NOT NULL OR COALESCE(instagram,'') <> '' OR COALESCE(facebook,'') <> '' OR COALESCE(tiktok,'') <> '' THEN 6 ELSE 0 END
-      + LEAST(6, (log(10, (COALESCE(instagram_followers,0) + COALESCE(facebook_followers,0)) + 1) / 6.0) * 6)
-      + LEAST(10, (log(10, COALESCE(product_count,0) + 1) / 2.6) * 10)
+      + LEAST(6, (log(((COALESCE(instagram_followers,0) + COALESCE(facebook_followers,0)) + 1)::float8) / 6.0) * 6)
+      + LEAST(10, (log((COALESCE(product_count,0) + 1)::float8) / 2.6) * 10)
       + CASE WHEN plus THEN 8 ELSE 0 END
       + CASE WHEN ${aov} >= 100 THEN 6 WHEN ${aov} >= 30 THEN 3 ELSE 0 END
       + CASE WHEN discovered_at >= now() - interval '30 days' THEN 8 ELSE 0 END
