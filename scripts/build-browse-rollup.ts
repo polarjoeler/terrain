@@ -9,7 +9,7 @@
  *   npx tsx --env-file=.env.local scripts/build-browse-rollup.ts --all        # every country (sizing test)
  *   npx tsx --env-file=.env.local scripts/build-browse-rollup.ts --check ZA,KE  # read-only correctness check
  */
-import { buildBrowseRollup, checkRollupCountry, migrateBrowseRollup } from "../lib/browse.ts";
+import { buildBrowseRollup, checkRollupCountry, migrateBrowseRollup, refreshTopLists } from "../lib/browse.ts";
 import { db } from "../lib/db";
 
 const arg = (k: string) => { const i = process.argv.indexOf(k); return i > -1 ? process.argv[i + 1] : undefined; };
@@ -32,6 +32,9 @@ async function main() {
       WHERE published AND activity_tier IS DISTINCT FROM 'not_a_store' AND country IS NOT NULL AND country <> ''`).map((r) => r.country);
   }
   const r = await buildBrowseRollup({ countries, bucketRows: Number(arg("--bucket-rows") ?? 30_000), log: (m) => console.log("  " + m) });
+  // The best-first ranking Leads opens on (kept in browse_cache). Its failure must not fail the rollup.
+  const t = Date.now();
+  await refreshTopLists().then((n) => console.log(`best-first lists: ${n} in ${((Date.now() - t) / 1000).toFixed(1)}s`), (e) => console.error("best-first lists failed:", e.message));
   console.log(`build ${r.build}: ${r.partitions} partitions · ${r.rows.toLocaleString()} rows · ${r.seconds}s`);
   await db().end();
 }

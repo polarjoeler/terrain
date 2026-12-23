@@ -10,6 +10,7 @@ import { getUserProfile, getOrgProfile, orgKey } from "@/lib/profile";
 import { browseQuery, type BrowseFilters } from "@/lib/browse";
 import { getList } from "@/lib/lists";
 import { Explorer, type ExploreInitial } from "@/app/admin/explore/explorer";
+import { openingSort } from "@/lib/opening-sort";
 
 // Per-user paywall — never cache this page across requests.
 export const dynamic = "force-dynamic";
@@ -78,7 +79,8 @@ export default async function Dashboard({
   };
   // ?list=<id> opens a Saved list — its stored view fully re-seeds the Explorer (overrides any drill).
   const savedView = sp.list ? await getList(email, sp.list).then((l) => l?.view ?? null).catch(() => null) : null;
-  const initial: ExploreInitial = (savedView as ExploreInitial) ?? drill;
+  const seed: ExploreInitial = (savedView as ExploreInitial) ?? drill;
+  const initial: ExploreInitial = { ...seed, sort: openingSort(seed, !!savedView) };
 
   // Tile numbers all come from the single getHomeStats() aggregate (one indexed
   // COUNT query) — same source as /insights and the homepage, so the counts agree.
