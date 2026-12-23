@@ -55,6 +55,8 @@ export type LeadDetail = {
    *  `revenue_ballpark_usd` says whether the MODEL priced this store at all, which is what the
    *  drawer gates the ballpark card (and the raw-estimate fallback) on. */
   revenue_band: string | null; revenue_confidence: string | null; revenue_ballpark_usd: string | null;
+  /** 'manual' = the figure in estimated_monthly_sales was typed by us, in the store's own currency. */
+  revenue_model: string | null;
   /** Columns an admin set by hand and locked against the crawlers (lib/field-locks.ts), or null. */
   locked_fields: string[] | null;
   /** Set by /api/lead: the viewer is an admin (may edit; sees vendor estimates). */
@@ -136,7 +138,7 @@ export async function getLeadDetail(domain: string, viewer: DetailViewer): Promi
            instagram, facebook, tiktok, instagram_followers, facebook_followers,
            launched_at, launched_source, first_seen, first_product_at, discovered_at,
            source, live_status, migrated_from, migrated_at,
-           crux_rank, crux_rank_month, crux_trend, revenue_confidence, revenue_ballpark_usd,
+           crux_rank, crux_rank_month, crux_trend, revenue_confidence, revenue_ballpark_usd, revenue_model,
            ${locks ? sql`locked_fields` : sql`NULL::text[]`} AS locked_fields,
            ${sql.unsafe(bandSqlExpr())} AS revenue_band,
            COALESCE((SELECT array_agg(tag ORDER BY tag) FROM store_tags WHERE store_tags.domain = imported_stores.domain), '{}') AS tags,

@@ -29,14 +29,17 @@
  *  Only `published` rows on a COMMERCE platform are scored — our list also holds NGOs, radio
  *  stations and ministries on WordPress/Webflow, which must never receive a revenue figure.
  *
+ *  This is the FIT, run by hand: it re-derives every figure from today's store counts, so applying it moves
+ *  every store. New stores are priced daily by revenue-fill.mjs from the figures this one last settled on;
+ *  after applying a refit, update ZA_LADDER in lib/revenue-ladder.mjs or the fill will undo it.
+ *
  *    node --env-file=.env.local scripts/revenue-ballpark.mjs                     # dry run, ZA
  *    node --env-file=.env.local scripts/revenue-ballpark.mjs --apply
  *    node --env-file=.env.local scripts/revenue-ballpark.mjs --countries NG,KE,EG,MA --apply
  */
 import postgres from "postgres";
+import { MODEL, ZAR_PER_USD, BUCKETS, COMMERCE, fmtZ } from "./lib/revenue-ladder.mjs";
 
-const MODEL = "ballpark_v6";
-const ZAR_PER_USD = 16.52;
 const ZA_MARKET_ZAR_YR = 159e9;          // World Wide Worx / Mastercard, SA online retail 2026
 // REJECTED APPROACHES, recorded so they are not retried:
 //  (a) ONE global k scaled to ZA's market => implied 0.08% of the US market, 40% of Australia's.
@@ -62,14 +65,8 @@ const BAND_K = parseFloat(arg("--band-k", "2.0"));
 const ALL = process.argv.includes("--all-countries");
 const MIN_ROWS = parseInt(arg("--min-rows", "500"), 10);
 const COUNTRIES = (arg("--countries", "ZA") || "").toUpperCase().split(",").map((s) => s.trim()).filter(Boolean);
-const BUCKETS = [1000, 5000, 10000, 50000, 100000, 500000, 1000000];
-// Platforms that actually indicate a shop. Bare WordPress / Webflow are excluded deliberately.
-const COMMERCE = ["Shopify", "WooCommerce", "Magento", "PrestaShop", "BigCommerce", "Wix",
-  "Squarespace", "Ecwid", "Shopware", "OpenCart", "storesjp", "colorme", "BASE", "makeshop",
-  "EC-CUBE", "Cafe24", "Odoo", "adobe_commerce", "shopstar"];
 
 const med = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : 0; };
-const fmtZ = (v) => v >= 1e6 ? `R${+(v / 1e6).toFixed(v / 1e6 < 10 ? 1 : 0)}m` : `R${Math.round(v / 1e3)}k`;
 
 async function shapeFor(sql, cc) {
   const shape = {}, cnt = {};
