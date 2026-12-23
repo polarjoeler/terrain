@@ -313,6 +313,7 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
   const listedBand = data?.revenue_band && cohort ? floorBand(data.revenue_band as RevenueBand, cohort) : null;
   const floored = listedBand && listedBand !== data?.revenue_band ? listedBand : null;
   const trend = (t: string | null) => t === "up" ? "text-mint" : t === "down" ? "text-orange" : "text-cyan";
+  const handSet = data?.revenue_model === "manual" || !!data?.locked_fields?.includes("estimated_monthly_sales");
   const stats = data ? ([
     data.revenue_ballpark_usd != null && data.revenue_band && { label: "Ballpark revenue", accent: "mint", value: String(data.revenue_band),
       sub: (data.revenue_confidence || floored) ? <>
@@ -321,9 +322,11 @@ export function LeadDrawer({ domain, onClose, onOpen, onShowGroup }: {
       </> : undefined },
     // The imported vendor sales estimate often contradicts the traffic-based ballpark (Keedo:
     // R6k–R23k vs R195k), so customers get the ballpark; the estimate is an admin cross-check, or the
-    // fallback when there's no ballpark at all.
-    data.estimated_monthly_sales != null && (data.canEdit || data.revenue_ballpark_usd == null) && { label: "Monthly sales", accent: "cyan", value: money(data.estimated_monthly_sales, data.currency)!,
-      sub: data.est_revenue_usd != null ? `≈ ${money(data.est_revenue_usd, "$")}` : "estimate" },
+    // fallback when there's no ballpark at all. The vendor's figure is in DOLLARS whatever the store's
+    // currency; only one we typed in ourselves is local.
+    data.estimated_monthly_sales != null && (data.canEdit || data.revenue_ballpark_usd == null) && { label: "Monthly sales", accent: "cyan",
+      value: money(data.estimated_monthly_sales, handSet ? data.currency : "US$")!,
+      sub: handSet ? "set by us" : data.revenue_ballpark_usd != null ? "vendor estimate · admins only" : "vendor estimate" },
     data.crux_rank != null && { label: "Traffic", accent: "lilac", value: rankLabel(Number(data.crux_rank)),
       sub: <>{data.crux_trend && data.crux_trend !== "flat" && <span className={`mr-1.5 ${trend(data.crux_trend)}`}>{data.crux_trend === "up" ? "▲" : data.crux_trend === "down" ? "▼" : "●"} {data.crux_trend}</span>}{data.crux_rank_month ? `Chrome UX · ${monthLabel(String(data.crux_rank_month))}` : "Chrome UX"}</> },
     data.product_count != null && { label: "Products", accent: "orange", value: data.product_count.toLocaleString(),
