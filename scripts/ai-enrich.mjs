@@ -20,7 +20,7 @@
 
 import postgres from "postgres";
 import { workReady } from "./lib/work-ready.mjs";
-import { homepageEmail } from "./lib/store-email.mjs";
+import { storeBasics, isStandInName } from "./lib/store-basics.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { retryLedger } from "./lib/retry-ledger.mjs";
@@ -89,7 +89,7 @@ function extractSocials(html) {
   return out;
 }
 
-async function gather(domain, platform) {
+async function gather({ domain, platform, name: storedName, has_email }) {
   const d = clean(domain);
   // Homepage first: if it doesn't open there is nothing to describe, and the catalogue isn't fetched.
   const home = await get(`https://${d}/`, 1_500_000);
@@ -108,7 +108,7 @@ async function gather(domain, platform) {
       }
     } catch { /* ignore */ }
   }
-  let title = "", metaDesc = "", socials = {}, email = null, html = "";
+  let title = "", metaDesc = "", socials = {}, name = null, email = null, html = "";
   if (home.status === 200) {
     html = home.text;
     title = (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim().slice(0, 160);
@@ -116,9 +116,12 @@ async function gather(domain, platform) {
       || html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)/i)?.[1]
       || "").trim().slice(0, 300);
     socials = extractSocials(html);
-    email = homepageEmail(html, domain);   // own domain, else brand-named freemail; `domain` keeps a marketplace path
+    // The store's own name and address. Shopify stores get up to three small extra pages for what the
+    // homepage didn't say (lib/store-basics.mjs). `domain` keeps a marketplace path.
+    ({ name, email } = await storeBasics({ domain, platform, html, get: (u) => get(u, 1_500_000),
+      needName: isStandInName(storedName, domain), needEmail: !has_email }));
   }
-  return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, email, html };
+  return { domain: d, title, metaDesc, types: [...types].slice(0, 10), titles, nProducts, socials, name, email, html };
 }
 
 // Nothing to classify from: no catalogue and no descriptive copy. Skip the AI
@@ -205,7 +208,7 @@ function stackSet(sql, row, html) {
 let STACK_COLS = false;
 
 async function processStore(sql, row) {
-  const g = await gather(row.domain, row.platform);
+  const g = await gather(row);
   if (g.retry) {
     if (DRY) { console.log(`~ ${g.domain}  didn't open`); return { ai: 0, retry: 1 }; }
     if (LEDGER.fail(row.domain)) await sql`UPDATE imported_stores SET ai_enriched_at = now() WHERE domain = ${row.domain}`;
@@ -218,7 +221,7 @@ async function processStore(sql, row) {
     catch (e) { console.log(`  ! ${g.domain}: AI failed (${e.message})`); }
   }
   if (DRY) {
-    console.log(`● ${g.domain}  [${g.nProducts}p]  ${g.metaDesc ? "meta✓" : "meta✗"}  socials:${Object.keys(g.socials).length}  ${lowInfo(g) ? "LOW-INFO (would skip AI)" : ""}`);
+    console.log(`● ${g.domain}  [${g.nProducts}p]  ${g.metaDesc ? "meta✓" : "meta✗"}  socials:${Object.keys(g.socials).length}  name:${g.name ?? "-"}  email:${g.email ? "✓" : "-"}  ${lowInfo(g) ? "LOW-INFO (would skip AI)" : ""}`);
     return { ai: 0 };
   }
   await sql`
@@ -228,7 +231,10 @@ async function processStore(sql, row) {
       instagram   = COALESCE(instagram, ${g.socials.instagram ?? null}),
       facebook    = COALESCE(facebook, ${g.socials.facebook ?? null}),
       tiktok      = COALESCE(tiktok, ${g.socials.tiktok ?? null}),
-      email       = COALESCE(email, ${g.email}),
+      email       = COALESCE(NULLIF(email, ''), ${g.email}),
+      -- discovery stores the domain as the name; only that stand-in (or a blank) is replaced
+      name        = CASE WHEN ${g.name}::text IS NOT NULL AND lower(btrim(coalesce(name, ''))) IN ('', lower(domain), 'www.' || lower(domain))
+                         THEN ${g.name}::text ELSE name END,
       ${stackSet(sql, row, g.html)}
       ai_enriched_at = now()
     WHERE domain = ${row.domain}`;
@@ -261,7 +267,7 @@ async function main() {
     }
     STACK_COLS = !process.env.AI_ENRICH_NO_STACK && (await sql`SELECT 1 FROM information_schema.columns
       WHERE table_name = 'imported_stores' AND column_name = 'app_signals' LIMIT 1`).length > 0;
-    const COLS = sql`i.domain, i.platform ${STACK_COLS ? sql`, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
+    const COLS = sql`i.domain, i.platform, i.name, coalesce(i.contact_email, i.email, '') <> '' AS has_email ${STACK_COLS ? sql`, i.theme, i.plugins, i.technologies, i.subscription_tools, i.apps, i.app_signals` : sql``}`;
     const WAITING = LEDGER.waiting();   // failed to open in the last 20h: not again yet
     const DUE = sql`i.published
         AND (i.live_status IS NULL OR i.live_status NOT IN ('dead', 'migrated'))
