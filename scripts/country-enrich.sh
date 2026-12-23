@@ -1,6 +1,6 @@
 #!/bin/bash
 # Country enricher — attribute the newly-banked global stores that land country-null (generic-TLD
-# Shopify from CT_BANK_GLOBAL) by reading Shopify.country / currency from their storefront. Hits
+# Shopify from CT_BANK_GLOBAL) by asking the shop's own record (/meta.json). Hits
 # each store's OWN domain, but Shopify custom domains resolve to Shopify's edge, so it rotates across
 # the Webshare fleet (measured 2026-11-09: 0 429s in 300 requests): 500 paced stores per run,
 # likeliest African stores first; 429s stop the run. Without the proxy file it would spend the home IP.

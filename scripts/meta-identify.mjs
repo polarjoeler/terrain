@@ -48,6 +48,7 @@
  */
 import postgres from "postgres";
 import { Resolver } from "node:dns/promises";
+import { shopRecord, normCountry as norm } from "./lib/shop-record.mjs";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { logChurn } from "./lib/churn.mjs";
 
@@ -60,7 +61,6 @@ const FLUSH = 250;
 const MAX_429_STREAK = 25;          // across all workers; at conc 24 a handful of 429s is noise
 const MAX_429_RATE = 0.2;           // …but a sustained 20% means the pool is being clamped
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
-const ALIAS = { GB: "UK" };         // lib/countries.ts uses UK; GB rows fall into region "Other"
 const MAX_ATTEMPTS = 3;             // runs that may see a Shopify-hosted store silent before it's final
 const RETRY_AFTER = "1 day";
 const RETRY_EVERY_H = 6;            // the retry query has no index; keep it to 4 runs a day
@@ -94,38 +94,9 @@ if (!PROXIES.length && !DIRECT) {
   process.exit(2);
 }
 
-async function metaOnce(host) {
-  const r = await fetchText(`https://${host}/meta.json`, {
-    proxy: pickProxy(PROXIES), timeoutMs: 10_000, maxBytes: 64_000, ua: UA, redirects: 3,
-  });
-  if (!r) return { miss: "unreachable", transient: true };
-  if (r.status === 429) return { miss: "blocked_429", throttled: true };
-  if (r.status === 402) return { miss: "frozen_402" };          // merchant stopped paying
-  if (r.status === 403) return { miss: "blocked_403" };
-  if (r.status >= 500) return { miss: `http_${r.status}`, transient: true };
-  if (r.status !== 200) return { miss: `http_${r.status}` };
-  if (!r.contentType.toLowerCase().includes("json")) return { miss: "html_at_meta" }; // off Shopify
-  try {
-    const d = JSON.parse(r.text);
-    return d && typeof d === "object" && d.id ? { shop: d } : { miss: "json_no_id" };
-  } catch { return { miss: "bad_json" }; }
-}
-
-// www. can hard-404 meta.json while the apex serves it; a transient failure gets one more try on
-// a different proxy (pickProxy is random) before it counts.
-async function getMeta(domain) {
-  let r = await metaOnce(domain);
-  if (r.transient) r = await metaOnce(domain);
-  if (r.shop || r.throttled || !/^www\./i.test(domain)) return r;
-  const apex = await metaOnce(domain.slice(4));
-  return apex.shop ? apex : r;
-}
-
-const norm = (c) => {
-  if (!c || typeof c !== "string" || !/^[A-Za-z]{2}$/.test(c)) return null;
-  const u = c.toUpperCase();
-  return ALIAS[u] ?? u;
-};
+const getMeta = (domain) => shopRecord(domain, (url) => fetchText(url, {
+  proxy: pickProxy(PROXIES), timeoutMs: 10_000, maxBytes: 64_000, ua: UA, redirects: 3,
+}));
 
 async function main() {
   const sql = postgres(process.env.DATABASE_URL, { prepare: false, max: 2, idle_timeout: 20,
