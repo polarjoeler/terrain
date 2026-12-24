@@ -21,3 +21,11 @@ export function fetchGuard({ window = 300, max429 = 0.05, maxNet = 0.6, rests = 
     return { act: strikes > rests ? "stop" : "rest", why };
   };
 }
+
+/**
+ * For a job where being refused is normal: stop only once going on is nearly pointless, over 80% of the
+ * last 100 STORES refused or silent (pass 429 for either, 200 for any answer). Count stores, not requests,
+ * because a refused store is asked several times. catalog-enrich, December 2026: its main step loses 45%
+ * of stores and is worth finishing; its fingerprint step lost 80-92%.
+ */
+export const futileGuard = () => fetchGuard({ window: 100, max429: 0.8, rests: 0 });

@@ -17,6 +17,7 @@
  */
 import postgres from "postgres";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
+import { futileGuard } from "./lib/fetch-guard.mjs";
 import { buildFp, ensureFpTable, upsertFp, deferFp, EMPTY_FP, FP_MARKETS, FP_STALE_DAYS, loadBrandDomains, buildVendors, ensureVendorTable, upsertVendors } from "./lib/catalog-fp.mjs";
 
 const ALL = process.argv.includes("--all");
@@ -277,7 +278,8 @@ async function main() {
       console.log("first 10:", rows.slice(0, 10).map((r) => r.domain).join(", "));
       return;
     }
-    let i = 0, ok = 0, done = 0, fps = 0, throttled = 0, finished = false;
+    let i = 0, ok = 0, done = 0, fps = 0, throttled = 0, finished = false, stopped = false;
+    const guard = futileGuard();
     // What each worker is waiting on. If every worker ends up awaiting a promise that holds no socket
     // or timer, Node empties its event loop and exits 0 mid-run with no error (5,000-store run on
     // 2026-11-30 stopped at ~2,200 that way), so say where they were stuck and exit non-zero.
@@ -330,6 +332,8 @@ async function main() {
               WHERE domain = ${domain}`;
           throttled++;
         }
+        // "Not Shopify" is an answer too. Refused, silent and broken all count as none (429 to the guard).
+        if (guard(r.retriable ? 429 : 200).act === "stop") { stopped = true; i = rows.length; }   // the rest stay queued
         if (++done % 200 === 0) process.stdout.write(`\r  ${done}/${rows.length}  (${ok} with catalog)`);
         phase[w] = "sleep";
         await sleep(PAUSE_MS);
@@ -338,7 +342,8 @@ async function main() {
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
     finished = true;
-    console.log(`\n✓ Done. ${ok}/${rows.length} returned a product catalogue; ${fps} fingerprinted${FP ? `, ${throttled} throttled (retry in ${FP_RETRY_DAYS}d)` : `, ${throttled} refused or unreachable (${BACKOFF ? "parked, retry in 6h–14d" : "retry next run"})`}.`);
+    if (stopped) console.log(`\nStopped early: over 80% of the last 100 stores refused or didn't answer. ${(rows.length - done).toLocaleString()} left for later runs.`);
+    console.log(`\n✓ Done. ${ok}/${done} returned a product catalogue; ${fps} fingerprinted${FP ? `, ${throttled} throttled (retry in ${FP_RETRY_DAYS}d)` : `, ${throttled} refused or unreachable (${BACKOFF ? "parked, retry in 6h–14d" : "retry next run"})`}.`);
   } finally {
     await sql.end();
     closeAgents();   // keep-alive proxy sockets would otherwise hold the process open
