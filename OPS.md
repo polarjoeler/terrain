@@ -290,3 +290,19 @@ TODO: commit completeness.mjs + today's Rex-local edits (ai-enrich rotator, tuni
 
 - **Per-machine performance/output tracker** (Rex / Lucy / Adam) — per-host heartbeat (hostname + load/disk/uptime) so monitoring knows *which box* and *is it online*, not just whether a job ran.
 - **Full job inventory + reprioritization** — every job: what it does, cadence, cost, market, still-earning-its-slot? Feeds both the tracker and the priority queue.
+
+## Contact names: Lucy uses Rex's model (2026-12-24)
+
+Lucy cannot run Ollama, but her `.env.local` pointed at `localhost`, so every store she crawled was saved
+without the model reading its text: 35,293 live African stores by 2026-12-24. A 200-store sample found a
+real person in 18 of them (9%); the same test on 100 of Rex's stores found none.
+
+- **Read or not:** a nameless store the model has read has `contact_name_source = 'llm-none'`. NULL means unread.
+  Stores Rex crawled before this change also look unread, so always pass `--claimed-by` for the catch-up.
+- **Catch-up, on Rex** (saved text only, no crawling; stop and restart it freely):
+  `node --env-file=.env.local scripts/contact-enrich.mjs --remine-names --claimed-by Peter-Johns-MacBook-Pro-2 --limit 40000 --concurrency 3`
+- **Link, once per machine:** Ollama on Rex listens on localhost only. `tailscale serve --bg --tcp 11434 tcp://127.0.0.1:11434`
+  on Rex opens it to our own Tailscale devices, not the internet. On Lucy, set `LOCAL_LLM_URL=http://<Rex's Tailscale IP>:11434/v1`.
+  Undo with `tailscale serve --tcp=11434 off`.
+- **If Rex is unreachable,** Lucy's crawl stops asking after 3 failures in a row, finishes without names, and
+  prints how many stores were left unread. The catch-up command picks those up.

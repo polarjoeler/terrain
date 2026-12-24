@@ -210,6 +210,8 @@ ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS contact_phone TEXT;
 -- permutation+verification pass needs, and on its own it personalises an outreach message.
 -- contact_name_source records HOW we know (jsonld | copy | atom | llm) — a name lifted from the
 -- site's own words is worth more than one a local model inferred, and the UI says which.
+-- 'llm-none' with no contact_name = the model read contact_text and nobody was named; NULL with no
+-- contact_name = not read yet (scripts/lib/name-read.mjs).
 -- contact_text banks the cleaned contact/about copy so a better extractor (or a better local
 -- model) can be re-run over it for free, without re-touching the store.
 ALTER TABLE imported_stores ADD COLUMN IF NOT EXISTS contacts JSONB;
