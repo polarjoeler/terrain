@@ -19,6 +19,7 @@ import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import { lane } from "./proxy-lane.mjs";
 
 export const DEFAULT_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
@@ -100,7 +101,17 @@ export function closeAgents() {
  *          null on a network-level failure (DNS, TLS, timeout, dead proxy).
  *          A non-2xx response is RETURNED, not nulled — callers distinguish 404 from unreachable.
  */
-export function fetchText(url, opts = {}) {
+export async function fetchText(url, opts = {}) {
+  // Every job shares the fleet, so a proxied request waits for this job's turn (lib/proxy-lane.mjs). The
+  // timeout starts once it has one. Direct requests are not queued.
+  const l = opts.proxy ? lane() : null;
+  if (!l) return fetchOnce(url, opts);
+  const release = await l.take();
+  let r = null;
+  try { r = await fetchOnce(url, opts); return r; } finally { release(r?.status); }
+}
+
+function fetchOnce(url, opts) {
   const { proxy = null, timeoutMs = 10_000, maxBytes = 700_000, ua = DEFAULT_UA, redirects = 3 } = opts;
   // Optional POST (e.g. Ecwid's public storefront API): method + body + extra headers. GET by default.
   const method = opts.method || "GET";
@@ -140,7 +151,7 @@ export function fetchText(url, opts = {}) {
           if (redirects <= 0) { resolve({ status: res.statusCode, url, location: loc, contentType: "", text: "" }); return; }
           let next;
           try { next = new URL(loc, url).href; } catch { resolve(null); return; }
-          resolve(fetchText(next, { ...opts, redirects: redirects - 1 }));
+          resolve(fetchOnce(next, { ...opts, redirects: redirects - 1 }));
           return;
         }
         // Decode a compressed body. Flush-on-finish so a body cut short (maxBytes, a dropped

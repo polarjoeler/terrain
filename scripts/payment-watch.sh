@@ -81,6 +81,7 @@ if [ -x "$PROBE_PY" ]; then
   # measured Webshare as strictly worse (5/10 throttled vs 10/10 clean direct) and so
   # runs direct. The two lanes hit different endpoints; don't unify them on vibes.
   ( cd "$HOME/shopify-radar" && STORE_PROBE_PROXY_FILE="$HOME/shopify-radar/proxies.txt" \
+      node "$HOME/storepulse/scripts/proxy-lane.mjs" hold --job checkout-watch --slots 10 -- \
       "$PROBE_PY" checkout_probe.py \
       --from-file "$HOME/storepulse/$OUT" --limit 4000 --concurrency 10 ) \
     || echo "!! checkout probe failed (continuing to sync partial)"

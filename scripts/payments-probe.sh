@@ -65,7 +65,9 @@ if [ -x "$PROBE_PY" ]; then
   # ceiling; it's not proven to be the main cause of the fresh-store payment gap — the no_gateways_found
   # hard tail + queue health are also suspects, to be diagnosed separately.) If proxies.txt is absent on
   # a box, checkout_probe.py falls back to direct automatically, so this is safe everywhere.
-  ( cd "$HOME/shopify-radar" && STORE_PROBE_PROXY_FILE="$HOME/shopify-radar/proxies.txt" "$PROBE_PY" checkout_probe.py \
+  ( cd "$HOME/shopify-radar" && STORE_PROBE_PROXY_FILE="$HOME/shopify-radar/proxies.txt" \
+      node "$HOME/storepulse/scripts/proxy-lane.mjs" hold --job checkout-probe --slots 24 -- \
+      "$PROBE_PY" checkout_probe.py \
       --from-file "$HOME/storepulse/feed/payment-queue.txt" --limit 5000 --concurrency 24 ) \
     || echo "!! checkout probe failed (continuing)"
   node --env-file=.env.local scripts/sync-checkout-payments.mjs || echo "!! sync failed (continuing)"

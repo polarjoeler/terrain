@@ -33,6 +33,7 @@ if [ -x "$PY" ] && "$PY" -c "import playwright" 2>/dev/null; then
   SCOPE="$(mktemp -t browser-probe-scope)"
   if node --env-file=.env.local scripts/list-unpaid-shopify-leads.mjs ZA KE NG > "$SCOPE" && [ -s "$SCOPE" ]; then
     ( cd "$HOME/shopify-radar" && STORE_PROBE_PROXY_FILE="$HOME/shopify-radar/proxies.txt" \
+        node "$HOME/storepulse/scripts/proxy-lane.mjs" hold --job checkout-browser --slots 6 -- \
         "$PY" checkout_probe_browser.py --domains "$SCOPE" --note no_gateways_found --limit 500 --concurrency 6 ) \
       || echo "!! browser probe failed (continuing)"
   else
