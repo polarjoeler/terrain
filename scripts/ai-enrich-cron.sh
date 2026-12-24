@@ -91,7 +91,8 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   REMAIN=$(remaining global)
   echo "global backlog (probe capped at $(( FLOOR + 1 ))): ${REMAIN:-?}"
   [ "${REMAIN:-0}" -ge 0 ] && [ "${REMAIN:-0}" -lt "$FLOOR" ] && { echo "→ global drained"; break; }
-  node --env-file=.env.local scripts/ai-enrich.mjs --all --limit "$BATCH"; RC=$?
+  # PROXY_TIER=4: worldwide work uses the proxies only when African work leaves them free (lib/proxy-lane.mjs)
+  PROXY_TIER=4 node --env-file=.env.local scripts/ai-enrich.mjs --all --limit "$BATCH"; RC=$?
   [ "$RC" -eq 3 ] && { echo "→ global: only stores waiting for another try are left"; break; }   # REMAIN still counts those
   [ "$RC" -ne 0 ] && { echo "!! global batch failed"; sleep 30; }
 done
