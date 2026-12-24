@@ -22,7 +22,8 @@ echo "===== catalog-enrich $(date '+%F %T') ====="
 # stores outside ZA/KE/NG (--global-share in catalog-enrich.mjs).
 cap 10800 node --env-file=.env.local scripts/catalog-enrich.mjs --limit 5000 --concurrency 16 || echo "!! catalog-enrich failed (continuing)"
 # Catalogue fingerprints (ZA/KE/NG): backfill, then the monthly refresh. Polite by design — a store
-# that 429s is parked for a few days, never retried in-run (see --fp in catalog-enrich.mjs).
+# that 429s is parked for a few days, never retried in-run (see --fp in catalog-enrich.mjs). Stops early
+# when nearly every store refuses (futileGuard); the rest wait for the next run.
 cap 3600 node --env-file=.env.local scripts/catalog-enrich.mjs --fp --limit 500 || echo "!! catalog fingerprints failed (continuing)"
 # Woo fingerprints into the same table, via the public Store API — Woo is excluded from
 # catalog-enrich on purpose (products.json is Shopify-only). Self-hosted origins, so this goes

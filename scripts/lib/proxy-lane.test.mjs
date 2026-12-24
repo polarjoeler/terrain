@@ -23,10 +23,11 @@ test("jobs that can't be slowed are taken off the top, even past the total", () 
   assert.deepEqual(split([j("py", 1, 24, { fixed: true }), j("a", 2, 40)], 48), { py: 24, a: 24 });
   assert.deepEqual(split([j("py", 1, 60, { fixed: true }), j("a", 2, 40)], 48), { py: 60, a: 1 });
 });
-test("a refused job slows down; less important ones step right back", () => {
+test("a refused job slows down; less important ones step right back only if they are refused too", () => {
   assert.equal(shareFor("a", [j("a", 2, 20, { refused: 0.06 })], 48), 10);
   assert.equal(shareFor("a", [j("a", 2, 20, { refused: 0.5 })], 48), 5);
-  assert.equal(shareFor("w", [j("w", 4, 20), j("a", 2, 20, { refused: 0.06 })], 48), 1);
+  assert.equal(shareFor("w", [j("w", 4, 20, { refused: 0.06 }), j("a", 2, 20, { refused: 0.06 })], 48), 1);
+  assert.equal(shareFor("w", [j("w", 4, 40), j("catalogue", 3, 4, { refused: 0.87 })], 48), 40);
   assert.equal(shareFor("a", [j("w", 4, 20, { refused: 0.5 }), j("a", 2, 20)], 48), 20);
 });
 test("unknown scripts come last; PROXY_TIER overrides", () => {
@@ -66,6 +67,14 @@ test("one 429 among a few answers is noise; a run of them is not", async () => {
   const go = async (n, status) => { for (let i = 0; i < n; i++) (await l.take())(status); };
   await go(5, 429); l.tick(); assert.equal(readJobs(dir)[0].refused, 0);
   await go(45, 200); l.tick(); assert.equal(readJobs(dir)[0].refused, 0.1);
+  l.close(); fs.rmSync(dir, { recursive: true });
+});
+test("a slowed job doesn't forget it was refused just because it now gets few answers", async () => {
+  const dir = tmp(); let t = 1_000_000; const l = new Lane({ job: "stack-reread", dir, slots: 48, now: () => t, pid: 5 });
+  const go = async (n, status) => { for (let i = 0; i < n; i++) (await l.take())(status); };
+  await go(20, 429); l.tick(); assert.equal(l.refused, 1);
+  t += 61_000; await go(8, 429); l.tick(); assert.equal(l.refused, 1);
+  t += 61_000; await go(8, 200); l.tick(); assert.equal(l.refused, 0);
   l.close(); fs.rmSync(dir, { recursive: true });
 });
 test("hold reserves slots while a command runs, passes its exit code on, then lets go", () => {

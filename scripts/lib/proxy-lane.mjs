@@ -30,7 +30,7 @@ export const tierOf = (job, env = process.env.PROXY_TIER) => (TIERS[env] ? Numbe
 // 40 in flight ran all night at 0.3% refused; 40 + 16 was refused 6% of the time within minutes.
 const SLOTS = Math.max(4, Number(process.env.PROXY_SLOTS) || 48);
 const DIR = process.env.PROXY_LANE_DIR || path.join(os.homedir(), ".terrain-proxy-lane");
-const TICK_MS = 2000, STALE_MS = 15_000, WANT_MS = 10_000, RATE_MS = 60_000, MIN_ANSWERS = 20;
+const TICK_MS = 2000, STALE_MS = 15_000, WANT_MS = 10_000, RATE_MS = 60_000, MIN_ANSWERS = 20, MIN_SLOWED = 5;
 const LIMITED = 0.05, BADLY = 0.2;
 
 /** Split `slots` between jobs [{id, tier, want, fixed}]. Everyone alive gets one, so nothing stalls for good;
@@ -53,11 +53,12 @@ export function allocate(jobs, slots) {
 }
 
 /** This job's share once rate limits are counted: slow down when we are being refused, and step right back
- *  when something more important is. The answer to a 429 is always fewer requests, never different ones. */
+ *  when something more important is too. Only when BOTH are: some jobs are refused at any speed for what they
+ *  ask (catalog-enrich, 70-90% on every run), and holding back a job that isn't refused doesn't help them. The answer to a 429 is always fewer requests, never different ones. */
 export function shareFor(id, jobs, slots) {
   const me = jobs.find((j) => j.id === id), share = allocate(jobs, slots).get(id) ?? 1;
   if (!me || me.fixed) return share;
-  if (jobs.some((j) => j.tier < me.tier && (j.refused ?? 0) > LIMITED)) return 1;
+  if ((me.refused ?? 0) > LIMITED && jobs.some((j) => j.tier < me.tier && (j.refused ?? 0) > LIMITED)) return 1;
   const by = (me.refused ?? 0) > BADLY ? 4 : (me.refused ?? 0) > LIMITED ? 2 : 1;
   return Math.max(1, Math.floor(share / by));
 }
@@ -97,7 +98,9 @@ export class Lane {
     this.note();
     this.peaks = this.peaks.filter(([at]) => t - at < WANT_MS);
     this.answers = this.answers.filter(([at]) => t - at < RATE_MS);
-    const n = this.answers.length, refused = n >= MIN_ANSWERS ? this.answers.filter(([, bad]) => bad).length / n : 0;
+    // Once slowed there are fewer answers to go on; needing 20 would forget the refusals and speed up again.
+    const n = this.answers.length, refused = n >= (this.refused > LIMITED ? MIN_SLOWED : MIN_ANSWERS) ? this.answers.filter(([, bad]) => bad).length / n : 0;
+    this.refused = refused;
     const me = { id: this.id, job: this.job, tier: this.tier, fixed: !!this.fixed, beat: t, since: this.since, refused: Number(refused.toFixed(3)),
       want: this.fixed || Math.max(1, ...this.peaks.map(([, w]) => w)), inFlight: this.inFlight, perMin: n };
     try {
