@@ -54,7 +54,7 @@ const CONTACT_META: Record<string, { label: string; tone: string; hint: string }
 };
 const NAME_SOURCE_LABEL: Record<string, string> = {
   copy: "from the site's copy", jsonld: "from the site's structured data",
-  atom: "from the blog feed author", llm: "inferred by the local model", manual: "entered by hand",
+  atom: "from the blog feed author", llm: "inferred by the local model", "llm-remine": "inferred by the local model", manual: "entered by hand",
   linkedin: "from LinkedIn", web: "from a web search",
 };
 const GUESS_LABEL: Record<string, string> = {

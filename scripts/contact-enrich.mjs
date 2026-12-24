@@ -46,6 +46,7 @@ import { pathToFileURL } from "node:url";
 import os from "node:os";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
+import { READ_NO_NAME, nameSourceFor, modelGate } from "./lib/name-read.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const has = (k) => process.argv.includes(k);
@@ -69,7 +70,14 @@ const REVALIDATE = has("--revalidate-names");
 // the 3b model, or before the prose rules were demoted, often has usable contact copy sitting in
 // contact_text with no name against it. Pure compute, so it belongs on the always-on box and
 // competes with nothing.
+//
+// Each store is read once: a nameless one is marked READ_NO_NAME (lib/name-read.mjs), so a stopped
+// run carries on where it left off. Stores crawled before that mark existed look unread even when
+// the model did read them, and re-reading those finds nothing (0 names in 100 of Rex's stores,
+// against 20 in 200 of Lucy's, 2026-12-24). --claimed-by limits the run to one machine's crawls.
+//   ... --remine-names --claimed-by Peter-Johns-MacBook-Pro-2 --limit 40000 --concurrency 3
 const REMINE = has("--remine-names");
+const CLAIMED_BY = arg("--claimed-by", "");
 // The nightly sweep marches down the revenue list, so the long tail stays unmeasured for weeks.
 // --sample takes a RANDOM slice of what is left instead: a few hundred stores is enough to tell
 // us whether the tail behaves like the head, today, rather than at the end of the census.
@@ -745,10 +753,14 @@ async function askLocal(r) {
       max_tokens: 120, temperature: 0,
       response_format: { type: "json_object" },
     }),
+    signal: AbortSignal.timeout(90000),   // the model may be on another machine that has gone away
   });
   if (!res.ok) throw new Error(`local LLM ${res.status}`);
   const data = await res.json();
-  return parseName(data.choices?.[0]?.message?.content ?? "");
+  // An unreadable reply is an answer, not an outage: at temperature 0 the same text gives the same
+  // reply every time, so retrying it would re-queue the store forever.
+  try { return parseName(data.choices?.[0]?.message?.content ?? ""); }
+  catch { return { name: null, role: null }; }
 }
 
 /* ---- verdict -------------------------------------------------------------- */
@@ -824,40 +836,62 @@ async function main() {
   try {
     if (REMINE) {
       if (!LOCAL_LLM_URL) { console.error("--remine-names needs LOCAL_LLM_URL (local, free)."); process.exit(2); }
-      const rows = await sql`
-        SELECT domain, name, category, contact_text, contact_email, email FROM imported_stores
-        WHERE contact_text IS NOT NULL AND length(contact_text) > 300
+      // Domains first, text later in small batches: the text of 35,000 stores is too much to hold.
+      const queue = (await sql`
+        SELECT domain FROM imported_stores
+        WHERE published
+          AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
+          AND activity_tier IS DISTINCT FROM 'not_a_store'
+          AND country = ANY(${countries.length ? countries : MARKETS})
+          AND length(contact_text) > 300
           AND contact_name IS NULL
-          ${countries.length ? sql`AND UPPER(country) = ANY(${countries})` : sql``}
-        ORDER BY estimated_monthly_sales DESC NULLS LAST
-        LIMIT ${LIMIT}`;
-      if (!rows.length) { console.log("no banked text left without a name."); return; }
-      console.log(`remine-names: ${rows.length} store(s)${DRY ? " [DRY]" : ""} · ${LOCAL_LLM_MODEL} · banked text only, no network`);
-      let found = 0, done = 0, failed = 0;
-      let i = 0;
-      await Promise.all(Array.from({ length: Math.min(CONC, rows.length) }, async () => {
-        while (i < rows.length) {
-          const r = rows[i++];
-          const brands = brandTokens(r.domain, r.name, r.category);
-          const localParts = [r.contact_email, r.email].filter(Boolean)
-            .map((e) => String(e).split("@")[0].toLowerCase().replace(/[^a-z]/g, ""));
-          let g;
-          try { g = await askLocal({ domain: r.domain, text: r.contact_text }); }
-          catch { failed++; done++; continue; }
-          const ok = personName(g.name, brands, localParts);
-          done++;
-          if (ok) {
-            found++;
-            if (DRY) console.log(`  + ${r.domain.padEnd(34)} ${ok}${g.role ? ` (${g.role})` : ""}`);
-            else await sql`UPDATE imported_stores SET contact_name = ${ok},
-              contact_role = COALESCE(${g.role ?? null}, contact_role),
-              contact_name_source = 'llm-remine' WHERE domain = ${r.domain}`.catch(() => {});
+          AND contact_name_source IS DISTINCT FROM ${READ_NO_NAME}
+          AND contact_source IS DISTINCT FROM 'manual'
+          ${CLAIMED_BY ? sql`AND contact_claimed_by = ${CLAIMED_BY}` : sql``}
+        ORDER BY (country = ANY(${FIRST})) DESC, estimated_monthly_sales DESC NULLS LAST, domain
+        LIMIT ${LIMIT}`).map((r) => r.domain);
+      if (!queue.length) { console.log("no banked text left unread."); return; }
+      console.log(`remine-names: ${queue.length} store(s)${CLAIMED_BY ? ` crawled by ${CLAIMED_BY}` : ""}${DRY ? " [DRY]" : ""} · ${LOCAL_LLM_MODEL} · banked text only, no network`);
+      const gate = modelGate(5);
+      let found = 0, done = 0, writeErrors = 0;
+      const BATCH = 200;
+      for (let at = 0; at < queue.length && gate.open; at += BATCH) {
+        // Re-checked per batch: a crawl may have named, or a person edited, one of these since.
+        const rows = await sql`
+          SELECT domain, name, category, contact_text, contact_email, email FROM imported_stores
+          WHERE domain = ANY(${queue.slice(at, at + BATCH)}) AND contact_name IS NULL
+            AND contact_source IS DISTINCT FROM 'manual'`;
+        let i = 0;
+        await Promise.all(Array.from({ length: Math.min(CONC, rows.length) }, async () => {
+          while (i < rows.length && gate.open) {
+            const r = rows[i++];
+            const brands = brandTokens(r.domain, r.name, r.category);
+            const localParts = [r.contact_email, r.email].filter(Boolean)
+              .map((e) => String(e).split("@")[0].toLowerCase().replace(/[^a-z]/g, ""));
+            let g;
+            try { g = await askLocal({ domain: r.domain, text: r.contact_text }); gate.ok(); }
+            catch (e) {
+              if (gate.fail()) console.error(`  ! local LLM not answering (${e.message}) — stopping; unread stores stay queued`);
+              continue;
+            }
+            const ok = personName(g.name, brands, localParts);
+            done++;
+            if (ok) found++;
+            if (DRY) { if (ok) console.log(`  + ${r.domain.padEnd(34)} ${ok}${g.role ? ` (${g.role})` : ""}`); continue; }
+            try {
+              await sql`UPDATE imported_stores SET
+                  contact_name = ${ok ?? null},
+                  contact_role = COALESCE(${ok ? g.role ?? null : null}, contact_role),
+                  contact_name_source = ${ok ? "llm-remine" : READ_NO_NAME}
+                WHERE domain = ${r.domain} AND contact_name IS NULL AND contact_source IS DISTINCT FROM 'manual'`;
+            } catch (e) { if (!writeErrors++) console.log(`  ! write ${r.domain}: ${e.message}`); }
           }
-          if (done % 200 === 0) console.log(`— ${done}/${rows.length}  found ${found}`);
-        }
-      }));
-      console.log(`\nDone. ${done} read, ${found} new names (${done ? Math.round(100 * found / done) : 0}%), ${failed} model errors.`);
+        }));
+        console.log(`— ${Math.min(at + BATCH, queue.length)}/${queue.length}  read ${done}  found ${found}`);
+      }
+      console.log(`\nDone. ${done} read, ${found} new names (${done ? Math.round(100 * found / done) : 0}%), ${gate.failed} model errors, ${writeErrors} write errors.`);
       console.log(`Each new name on a non-named address is a permutation candidate for contact-permute.`);
+      if (!gate.open) process.exitCode = 1;
       return;
     }
     if (REVALIDATE) {
@@ -997,7 +1031,8 @@ async function main() {
     let stacked = 0;
 
     const tally = { named: 0, role_targeted: 0, role_generic: 0, form_only: 0, none: 0 };
-    let done = 0, unreachable = 0, named = 0, llmCalls = 0, rateLimitHits = 0, closed = 0;
+    let done = 0, unreachable = 0, named = 0, llmCalls = 0, rateLimitHits = 0, closed = 0, unread = 0;
+    const gate = modelGate(3);
 
     let cursor = 0;
     await Promise.all(Array.from({ length: Math.min(CONC, rows.length) }, async () => {
@@ -1031,20 +1066,26 @@ async function main() {
         }
 
         // Only pay for the model when the free extractors came up empty AND there's copy to read.
-        if (!NO_LLM && !r.name && r.text.length > 200 && (LOCAL_LLM_URL || ALLOW_PAID)) {
+        let read = false;   // did the model answer for this store's text?
+        const wantsModel = !NO_LLM && !r.name && r.text.length > 200;
+        if (wantsModel && gate.open && (LOCAL_LLM_URL || ALLOW_PAID)) {
           if (!LOCAL_LLM_URL && ALLOW_PAID) {
             // Paid is opt-in for the category pass, not wired here: naming a person is exactly the
             // job the local box was bought for. Skip rather than silently bill.
           } else {
             try {
               const g = await askLocal(r);
+              gate.ok(); read = true;
               const ok = personName(g.name, r.brands, r.localParts);
               if (ok) { r.name = ok; r.nameSource = "llm"; r.role ??= g.role; }
               llmCalls++;
             }
-            catch (e) { if (llmCalls === 0) console.log(`  ! local LLM unavailable (${e.message}) — regex only`); }
+            catch (e) {
+              if (gate.fail()) console.log(`  ! local LLM not answering at ${LOCAL_LLM_URL} (${e.message}) — regex only for the rest of this run`);
+            }
           }
         }
+        if (wantsModel && !read) unread++;
 
         // Last resort only: a weak name beats no name when there is no model, but it must never
         // outrank one.
@@ -1067,6 +1108,7 @@ async function main() {
           // (app/admin/explore/store-edit-action.ts). The crawl still refreshes the ranked `contacts`
           // list and its bookkeeping, but every field the admin owns keeps the human value — even
           // under --overwrite, which exists to undo EXTRACTOR bugs, not hand corrections.
+          const nameSource = nameSourceFor({ name: r.name, source: r.nameSource, read });
           const own = (crawled, col) => sql`CASE WHEN contact_source = 'manual' THEN ${sql(col)} ELSE ${crawled} END`;
           await sql`
             UPDATE imported_stores SET
@@ -1075,7 +1117,7 @@ async function main() {
               contact_email     = ${own(sql`${r.best?.email ?? null}`, "contact_email")},
               contact_source    = ${own(sql`${r.best?.source ?? null}`, "contact_source")},
               contact_name      = ${own(OVERWRITE ? sql`${r.name ?? null}` : sql`COALESCE(${r.name ?? null}, contact_name)`, "contact_name")},
-              contact_name_source = ${own(OVERWRITE ? sql`${r.nameSource ?? null}` : sql`COALESCE(${r.nameSource ?? null}, contact_name_source)`, "contact_name_source")},
+              contact_name_source = ${own(OVERWRITE ? sql`${nameSource}` : sql`CASE WHEN ${r.name ?? null}::text IS NULL AND contact_name IS NOT NULL THEN contact_name_source ELSE ${nameSource} END`, "contact_name_source")},
               contact_role      = ${own(OVERWRITE ? sql`${r.role ?? null}` : sql`COALESCE(${r.role ?? null}, contact_role)`, "contact_role")},
               contact_phone     = ${own(sql`COALESCE(${r.phone ?? null}, contact_phone)`, "contact_phone")},
               whatsapp          = ${own(sql`COALESCE(${r.wa ?? null}, whatsapp)`, "whatsapp")},
@@ -1099,6 +1141,7 @@ async function main() {
     const pct = (n) => (done ? `${Math.round((n / done) * 100)}%` : "0%");
     console.log(`\nDone. ${done} store(s), ${unreachable} unreachable, ${closed} closed storefronts (402/403/423), ${rateLimitHits} rate-limited (re-queued), ${llmCalls} local-LLM calls.`);
     console.log(`  stack read from the homepage for ${stacked} store(s) (theme/apps/tech; deep scan not needed for these)${HAS_APP_SIGNALS ? "" : " — app_signals column absent, signals not stored"}.`);
+    if (unread) console.log(`  ⚠ ${unread} store(s) saved without the model reading them (${NO_LLM || !LOCAL_LLM_URL ? "none configured" : `${gate.failed} failed calls`}) — --remine-names picks them up later.`);
     if (rateLimitHits > done * 0.1) console.log("  ⚠ >10% rate-limited — raise --delay-ms, lower --concurrency, or check the proxy fleet.");
     console.log(`  named          ${String(tally.named).padStart(6)}  ${pct(tally.named)}   ← reaches a person`);
     console.log(`  role_targeted  ${String(tally.role_targeted).padStart(6)}  ${pct(tally.role_targeted)}   ← owner@/accounts@/press@`);
