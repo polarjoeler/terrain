@@ -1129,8 +1129,9 @@ async function main() {
         if (wantsModel && !read) unread++;
 
         // Last resort only: a weak name beats no name when there is no model, but it must never
-        // outrank one.
-        if (!r.name && r.proseName) {
+        // outrank one. That includes the model's "nobody is named here": these rules are right about
+        // 1 time in 8, and answering after it had read the page is how web designers became contacts.
+        if (!r.name && !read && r.proseName) {
           const ok = personName(r.proseName, r.brands, r.localParts);
           if (ok) { r.name = ok; r.nameSource = "copy"; }
         }
