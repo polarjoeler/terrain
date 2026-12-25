@@ -44,9 +44,11 @@ import postgres from "postgres";
 import { revealEmails } from "./lib/email-reveal.mjs";
 import { pathToFileURL } from "node:url";
 import os from "node:os";
+import { writeFileSync } from "node:fs";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
 import { READ_NO_NAME, nameSourceFor, modelGate } from "./lib/name-read.mjs";
+import { isTemplatePerson } from "./lib/template-people.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const has = (k) => process.argv.includes(k);
@@ -65,6 +67,11 @@ const OVERWRITE = has("--overwrite");
 // pass. Free and instant: no network, no store is touched. The point of banking contact_text is
 // that an extractor fix can be applied retroactively without re-crawling anything.
 const REVALIDATE = has("--revalidate-names");
+// --drop-template-names --source llm-remine --backup FILE: clear saved names that are a website template's
+// sample staff (lib/template-people.mjs) or came off a marketplace's own page. --dry lists them.
+const DROP_TEMPLATE = has("--drop-template-names");
+const NAME_SOURCE = arg("--source", "");
+const BACKUP = arg("--backup", "");
 // Re-extract names from text we ALREADY banked, with no network at all. --revalidate-names only
 // re-judges names already stored; this finds ones earlier passes missed — a store crawled under
 // the 3b model, or before the prose rules were demoted, often has usable contact copy sitting in
@@ -834,6 +841,37 @@ async function main() {
     // (the 2026-10-29 lock jam). DDL above is --migrate-gated, so this only guards normal writes.
     connection: { statement_timeout: 120000, idle_in_transaction_session_timeout: 120000, lock_timeout: 5000 } });
   try {
+    // selar.com/m/<seller>: this crawler asks for /contact on the bare host, so it reads the marketplace's
+    // own pages. It saved one product page as the contact text of 6,247 Selar sellers, and that page's
+    // seller as the contact on nearly all of them (2026-12-26). Such stores have no site here to read.
+    const OWN_SITE = sql`domain NOT LIKE '%/_%'`;
+    if (DROP_TEMPLATE) {
+      if (!NAME_SOURCE || NAME_SOURCE === "manual") { console.error("--drop-template-names needs --source (e.g. llm-remine); never manual."); process.exit(2); }
+      if (!DRY && !BACKUP) { console.error("--drop-template-names needs --backup FILE (or --dry)."); process.exit(2); }
+      const queue = (await sql`SELECT domain FROM imported_stores WHERE contact_name_source = ${NAME_SOURCE}
+        AND contact_name IS NOT NULL AND contact_source IS DISTINCT FROM 'manual'`).map((r) => r.domain);
+      const hits = [];
+      for (let at = 0; at < queue.length; at += 250) {
+        const rows = await sql`SELECT domain, contact_name, contact_role, contact_name_source, contact_text FROM imported_stores
+          WHERE domain = ANY(${queue.slice(at, at + 250)}) AND contact_name IS NOT NULL`;
+        for (const { contact_text, ...row } of rows)
+          if (pathHosted(row.domain) || isTemplatePerson(row.contact_name, contact_text)) hits.push(row);
+      }
+      if (DRY) for (const h of hits) console.log(`  drop  ${h.domain.padEnd(40)} "${h.contact_name}"`);
+      else {
+        writeFileSync(BACKUP, JSON.stringify(hits, null, 1), { flag: "wx" });   // never over an earlier backup
+        let cleared = 0;
+        for (let at = 0; at < hits.length; at += 100) {
+          const b = hits.slice(at, at + 100);
+          cleared += (await sql`UPDATE imported_stores s SET contact_name = NULL, contact_role = NULL, contact_name_source = ${READ_NO_NAME}
+            FROM unnest(${b.map((h) => h.domain)}::text[], ${b.map((h) => h.contact_name)}::text[]) AS h(domain, name)
+            WHERE s.domain = h.domain AND s.contact_name = h.name AND s.contact_source IS DISTINCT FROM 'manual'`).count;
+        }
+        console.log(`cleared ${cleared}; backup of ${hits.length} in ${BACKUP}`);
+      }
+      console.log(`${hits.length} of ${queue.length} "${NAME_SOURCE}" names are template or marketplace names${DRY ? " [DRY]" : ""}.`);
+      return;
+    }
     if (REMINE) {
       if (!LOCAL_LLM_URL) { console.error("--remine-names needs LOCAL_LLM_URL (local, free)."); process.exit(2); }
       // Domains first, text later in small batches: the text of 35,000 stores is too much to hold.
@@ -846,6 +884,7 @@ async function main() {
           AND length(contact_text) > 300
           AND contact_name IS NULL
           AND contact_name_source IS DISTINCT FROM ${READ_NO_NAME}
+          AND ${OWN_SITE}
           AND contact_source IS DISTINCT FROM 'manual'
           ${CLAIMED_BY ? sql`AND contact_claimed_by = ${CLAIMED_BY}` : sql``}
         ORDER BY (country = ANY(${FIRST})) DESC, estimated_monthly_sales DESC NULLS LAST, domain
@@ -874,7 +913,8 @@ async function main() {
               if (gate.fail()) console.error(`  ! local LLM not answering (${e.message}) — stopping; unread stores stay queued`);
               continue;
             }
-            const ok = personName(g.name, brands, localParts);
+            const person = personName(g.name, brands, localParts);
+            const ok = person && !isTemplatePerson(person, r.contact_text) ? person : null;
             done++;
             if (ok) found++;
             if (DRY) { if (ok) console.log(`  + ${r.domain.padEnd(34)} ${ok}${g.role ? ` (${g.role})` : ""}`); continue; }
@@ -964,7 +1004,7 @@ async function main() {
     const appColsS = HAS_APP_SIGNALS ? sql`, s.apps, s.app_signals` : sql``;
     const rows = DOMAINS.length
       ? await sql`SELECT domain, name, email, platform, category, theme, plugins, technologies, subscription_tools ${appCols}
-          FROM imported_stores WHERE domain = ANY(${DOMAINS})`
+          FROM imported_stores WHERE domain = ANY(${DOMAINS}) AND ${OWN_SITE}`
       : await sql`
         -- Atomic claim-and-take. FOR UPDATE SKIP LOCKED means two workers racing at the same
         -- instant get disjoint sets instead of the same rows; the claim timestamp means a worker
@@ -980,6 +1020,7 @@ async function main() {
           ${platArg === "shopify" ? sql`AND LOWER(platform) = 'shopify'`
             : platArg === "non-shopify" ? sql`AND (platform IS NULL OR LOWER(platform) <> 'shopify')`
             : platArg ? sql`AND LOWER(platform) = ${platArg}` : sql``}
+          AND ${OWN_SITE}
           AND (contact_checked_at IS NULL OR contact_checked_at < now() - (${REPROBE_DAYS} || ' days')::interval)
           AND (contact_claimed_at IS NULL OR contact_claimed_at < now() - ${CLAIM_TTL}::interval)
         -- Worst-first by value: the stores a customer is most likely to pitch, and the ones where a
@@ -1093,6 +1134,8 @@ async function main() {
           const ok = personName(r.proseName, r.brands, r.localParts);
           if (ok) { r.name = ok; r.nameSource = "copy"; }
         }
+
+        if (r.name && isTemplatePerson(r.name, r.text)) { r.name = null; r.nameSource = null; r.role = null; }
 
         const t = contactType(r);
         tally[t]++;
