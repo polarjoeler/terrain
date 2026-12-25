@@ -306,3 +306,12 @@ real person in 18 of them (9%); the same test on 100 of Rex's stores found none.
   Undo with `tailscale serve --tcp=11434 off`.
 - **If Rex is unreachable,** Lucy's crawl stops asking after 3 failures in a row, finishes without names, and
   prints how many stores were left unread. The catch-up command picks those up.
+
+## Fake contact names (2026-12-26)
+
+- **Template staff:** themes ship made-up people ("Troy Gray CEO / Founder"). `scripts/lib/template-people.mjs` rejects a
+  name only when the template's own words follow it, so a real person with the same name is kept. When a name turns up
+  on unrelated stores, read the saved text around it before adding it there.
+- **Marketplace pages:** `selar.com/m/<seller>` stores are not crawled for contacts. The crawler was reading Selar's own pages.
+- **Clear saved ones:** `node --env-file=.env.local scripts/contact-enrich.mjs --drop-template-names --source llm-remine --dry`,
+  then the same with `--backup FILE` instead of `--dry`. It never touches hand-edited contacts.
