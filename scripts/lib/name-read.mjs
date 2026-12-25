@@ -24,3 +24,14 @@ export function modelGate(maxFailures = 3) {
     fail() { streak++; failed++; return streak === maxFailures; },   // true once, when it closes
   };
 }
+
+/** How much of a store's saved text the model is shown. Up to 8,000 characters are saved. */
+export const MODEL_READS = 3500;
+
+/** May the simple text rules name someone the model did not? Not on text it has read: its "nobody" there
+ *  is usually right, and what the rules find is mostly web designers ("Created by Selah Digital"). Further
+ *  down the page it never looked, and there the rules mostly find real founders (200-store sample, 2026-12-26). */
+export function rulesMayName({ name, text, read }) {
+  if (!name) return false;
+  return !read || !String(text || "").slice(0, MODEL_READS).toLowerCase().includes(name.toLowerCase());
+}

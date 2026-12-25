@@ -47,7 +47,7 @@ import os from "node:os";
 import { writeFileSync } from "node:fs";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
-import { READ_NO_NAME, nameSourceFor, modelGate } from "./lib/name-read.mjs";
+import { READ_NO_NAME, nameSourceFor, modelGate, MODEL_READS, rulesMayName } from "./lib/name-read.mjs";
 import { isTemplatePerson } from "./lib/template-people.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
@@ -734,7 +734,7 @@ function namePrompt(r) {
   return `Below is the contact/about copy from the website ${r.domain}.
 
 """
-${r.text.slice(0, 3500)}
+${r.text.slice(0, MODEL_READS)}
 """
 
 Who is the individual person that runs this business, if the text names one?
@@ -1129,9 +1129,8 @@ async function main() {
         if (wantsModel && !read) unread++;
 
         // Last resort only: a weak name beats no name when there is no model, but it must never
-        // outrank one. That includes the model's "nobody is named here": these rules are right about
-        // 1 time in 8, and answering after it had read the page is how web designers became contacts.
-        if (!r.name && !read && r.proseName) {
+        // outrank one, nor the model's "nobody" about text it has read (lib/name-read.mjs).
+        if (!r.name && rulesMayName({ name: r.proseName, text: r.text, read })) {
           const ok = personName(r.proseName, r.brands, r.localParts);
           if (ok) { r.name = ok; r.nameSource = "copy"; }
         }
