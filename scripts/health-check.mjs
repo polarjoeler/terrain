@@ -9,7 +9,8 @@
  */
 import postgres from "postgres";
 import { rollupFresh } from "./lib/work-ready.mjs";
-import { statSync } from "fs";
+import { siteUpdate } from "./lib/site-update.mjs";
+import { readFileSync, statSync } from "fs";
 import { homedir, hostname } from "os";
 import { execFileSync } from "child_process";
 
@@ -150,6 +151,13 @@ stallRule("woo-checkout", mins(e.woo), useRollup ? 260 : 200, e.woo_todo, 50);  
     age == null ? "no probes recorded" : `last WordPress host probed ${age < 60 ? age + "m" : Math.round(age / 60) + "h"} ago (limit 36h)`);
 }
 
+// 1e. Current's daily site update (added 2026-12-27) — a different product, but it runs here and nothing else watches it.
+{
+  let log = "";
+  try { log = readFileSync(process.env.CURRENT_PUBLISH_LOG || `${homedir()}/Library/Logs/current-publish.log`, "utf8"); } catch { /* no log = no update on record */ }
+  const u = siteUpdate(log);
+  add("current-site-update", u.ok, u.detail);
+}
 
 // 2. Known failure modes — oversized caches read whole into one string (the 512MB crash).
 for (const p of ["shopify-radar/checkout_cache.json"]) {
