@@ -47,7 +47,7 @@ import os from "node:os";
 import { writeFileSync } from "node:fs";
 import { loadProxies, pickProxy, fetchText, closeAgents } from "./lib/proxy-fetch.mjs";
 import { readStack, mergeStack, joinOrNull } from "./lib/storefront-stack.mjs";
-import { READ_NO_NAME, nameSourceFor, modelGate, MODEL_READS, rulesMayName } from "./lib/name-read.mjs";
+import { READ_NO_NAME, READ_ALL_NO_NAME, SECOND_PASS_FROM, nameSourceFor, modelGate, readForName, rulesMayName } from "./lib/name-read.mjs";
 import { isTemplatePerson } from "./lib/template-people.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
@@ -78,13 +78,15 @@ const BACKUP = arg("--backup", "");
 // contact_text with no name against it. Pure compute, so it belongs on the always-on box and
 // competes with nothing.
 //
-// Each store is read once: a nameless one is marked READ_NO_NAME (lib/name-read.mjs), so a stopped
+// Each store is read once: a nameless one is marked READ_ALL_NO_NAME (lib/name-read.mjs), so a stopped
 // run carries on where it left off. Stores crawled before that mark existed look unread even when
 // the model did read them, and re-reading those finds nothing (0 names in 100 of Rex's stores,
 // against 20 in 200 of Lucy's, 2026-12-24). --claimed-by limits the run to one machine's crawls.
 //   ... --remine-names --claimed-by Peter-Johns-MacBook-Pro-2 --limit 40000 --concurrency 3
 const REMINE = has("--remine-names");
 const CLAIMED_BY = arg("--claimed-by", "");
+// --second-pass: only stores whose first 3,500 characters were read and named nobody, starting after them.
+const SECOND_PASS = has("--second-pass");
 // The nightly sweep marches down the revenue list, so the long tail stays unmeasured for weeks.
 // --sample takes a RANDOM slice of what is left instead: a few hundred stores is enough to tell
 // us whether the tail behaves like the head, today, rather than at the end of the census.
@@ -734,7 +736,7 @@ function namePrompt(r) {
   return `Below is the contact/about copy from the website ${r.domain}.
 
 """
-${r.text.slice(0, MODEL_READS)}
+${r.text}
 """
 
 Who is the individual person that runs this business, if the text names one?
@@ -881,18 +883,18 @@ async function main() {
           AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
           AND activity_tier IS DISTINCT FROM 'not_a_store'
           AND country = ANY(${countries.length ? countries : MARKETS})
-          AND length(contact_text) > 300
           AND contact_name IS NULL
-          AND contact_name_source IS DISTINCT FROM ${READ_NO_NAME}
+          ${SECOND_PASS ? sql`AND contact_name_source = ${READ_NO_NAME}`   /* no length() here: measuring 34,000 texts timed out */
+            : sql`AND length(contact_text) > 300 AND (contact_name_source IS NULL OR contact_name_source NOT IN (${READ_NO_NAME}, ${READ_ALL_NO_NAME}))`}
           AND ${OWN_SITE}
           AND contact_source IS DISTINCT FROM 'manual'
           ${CLAIMED_BY ? sql`AND contact_claimed_by = ${CLAIMED_BY}` : sql``}
         ORDER BY (country = ANY(${FIRST})) DESC, estimated_monthly_sales DESC NULLS LAST, domain
         LIMIT ${LIMIT}`).map((r) => r.domain);
       if (!queue.length) { console.log("no banked text left unread."); return; }
-      console.log(`remine-names: ${queue.length} store(s)${CLAIMED_BY ? ` crawled by ${CLAIMED_BY}` : ""}${DRY ? " [DRY]" : ""} · ${LOCAL_LLM_MODEL} · banked text only, no network`);
+      console.log(`remine-names${SECOND_PASS ? " (second pass)" : ""}: ${queue.length} store(s)${CLAIMED_BY ? ` crawled by ${CLAIMED_BY}` : ""}${DRY ? " [DRY]" : ""} · ${LOCAL_LLM_MODEL} · banked text only, no network`);
       const gate = modelGate(5);
-      let found = 0, done = 0, writeErrors = 0;
+      let found = 0, done = 0, calls = 0, writeErrors = 0;
       const BATCH = 200;
       for (let at = 0; at < queue.length && gate.open; at += BATCH) {
         // Re-checked per batch: a crawl may have named, or a person edited, one of these since.
@@ -907,14 +909,18 @@ async function main() {
             const brands = brandTokens(r.domain, r.name, r.category);
             const localParts = [r.contact_email, r.email].filter(Boolean)
               .map((e) => String(e).split("@")[0].toLowerCase().replace(/[^a-z]/g, ""));
-            let g;
-            try { g = await askLocal({ domain: r.domain, text: r.contact_text }); gate.ok(); }
-            catch (e) {
-              if (gate.fail()) console.error(`  ! local LLM not answering (${e.message}) — stopping; unread stores stay queued`);
+            const g = await readForName({
+              text: r.contact_text, from: SECOND_PASS ? SECOND_PASS_FROM : 0,
+              ask: (text) => askLocal({ domain: r.domain, text }),
+              accept: (n) => { const p = personName(n, brands, localParts); return p && !isTemplatePerson(p, r.contact_text) ? p : null; },
+            });
+            calls += g.calls;
+            if (g.error) {
+              if (gate.fail()) console.error(`  ! local LLM not answering (${g.error.message}) — stopping; unread stores stay queued`);
               continue;
             }
-            const person = personName(g.name, brands, localParts);
-            const ok = person && !isTemplatePerson(person, r.contact_text) ? person : null;
+            if (g.calls) gate.ok();
+            const ok = g.name;
             done++;
             if (ok) found++;
             if (DRY) { if (ok) console.log(`  + ${r.domain.padEnd(34)} ${ok}${g.role ? ` (${g.role})` : ""}`); continue; }
@@ -922,14 +928,14 @@ async function main() {
               await sql`UPDATE imported_stores SET
                   contact_name = ${ok ?? null},
                   contact_role = COALESCE(${ok ? g.role ?? null : null}, contact_role),
-                  contact_name_source = ${ok ? "llm-remine" : READ_NO_NAME}
+                  contact_name_source = ${ok ? "llm-remine" : READ_ALL_NO_NAME}
                 WHERE domain = ${r.domain} AND contact_name IS NULL AND contact_source IS DISTINCT FROM 'manual'`;
             } catch (e) { if (!writeErrors++) console.log(`  ! write ${r.domain}: ${e.message}`); }
           }
         }));
         console.log(`— ${Math.min(at + BATCH, queue.length)}/${queue.length}  read ${done}  found ${found}`);
       }
-      console.log(`\nDone. ${done} read, ${found} new names (${done ? Math.round(100 * found / done) : 0}%), ${gate.failed} model errors, ${writeErrors} write errors.`);
+      console.log(`\nDone. ${done} read, ${found} new names (${done ? Math.round(100 * found / done) : 0}%), ${calls} model calls, ${gate.failed} model errors, ${writeErrors} write errors.`);
       console.log(`Each new name on a non-named address is a permutation candidate for contact-permute.`);
       if (!gate.open) process.exitCode = 1;
       return;
@@ -1107,30 +1113,29 @@ async function main() {
         }
 
         // Only pay for the model when the free extractors came up empty AND there's copy to read.
-        let read = false;   // did the model answer for this store's text?
+        let readTo = 0;   // how much of this store's text the model has read
         const wantsModel = !NO_LLM && !r.name && r.text.length > 200;
         if (wantsModel && gate.open && (LOCAL_LLM_URL || ALLOW_PAID)) {
           if (!LOCAL_LLM_URL && ALLOW_PAID) {
             // Paid is opt-in for the category pass, not wired here: naming a person is exactly the
             // job the local box was bought for. Skip rather than silently bill.
           } else {
-            try {
-              const g = await askLocal(r);
-              gate.ok(); read = true;
-              const ok = personName(g.name, r.brands, r.localParts);
-              if (ok) { r.name = ok; r.nameSource = "llm"; r.role ??= g.role; }
-              llmCalls++;
-            }
-            catch (e) {
-              if (gate.fail()) console.log(`  ! local LLM not answering at ${LOCAL_LLM_URL} (${e.message}) — regex only for the rest of this run`);
-            }
+            const g = await readForName({
+              text: r.text,
+              ask: (text) => askLocal({ domain: r.domain, text }),
+              accept: (n) => { const p = personName(n, r.brands, r.localParts); return p && !isTemplatePerson(p, r.text) ? p : null; },
+            });
+            llmCalls += g.calls; readTo = g.readTo;
+            if (g.name) { r.name = g.name; r.nameSource = "llm"; r.role ??= g.role; }
+            if (!g.error) gate.ok();
+            else if (gate.fail()) console.log(`  ! local LLM not answering at ${LOCAL_LLM_URL} (${g.error.message}) — regex only for the rest of this run`);
           }
         }
-        if (wantsModel && !read) unread++;
+        if (wantsModel && !readTo) unread++;
 
         // Last resort only: a weak name beats no name when there is no model, but it must never
         // outrank one, nor the model's "nobody" about text it has read (lib/name-read.mjs).
-        if (!r.name && rulesMayName({ name: r.proseName, text: r.text, read })) {
+        if (!r.name && rulesMayName({ name: r.proseName, text: r.text, readTo })) {
           const ok = personName(r.proseName, r.brands, r.localParts);
           if (ok) { r.name = ok; r.nameSource = "copy"; }
         }
@@ -1151,7 +1156,7 @@ async function main() {
           // (app/admin/explore/store-edit-action.ts). The crawl still refreshes the ranked `contacts`
           // list and its bookkeeping, but every field the admin owns keeps the human value — even
           // under --overwrite, which exists to undo EXTRACTOR bugs, not hand corrections.
-          const nameSource = nameSourceFor({ name: r.name, source: r.nameSource, read });
+          const nameSource = nameSourceFor({ name: r.name, source: r.nameSource, text: r.text, readTo });
           const own = (crawled, col) => sql`CASE WHEN contact_source = 'manual' THEN ${sql(col)} ELSE ${crawled} END`;
           await sql`
             UPDATE imported_stores SET
