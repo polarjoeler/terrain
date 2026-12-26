@@ -8,6 +8,7 @@ test("a template's sample staff are not contacts", () => {
   for (const [name, text] of [
     ["Troy Gray", "Phasellus aliquet egestas mauris in venenatis. Troy Gray CEO / Founder Lorem ipsum dolor sit amet"],
     ["Troy Gray", "name=&#8221;Troy Gray&#8221; title=&#8221;CEO / Founder&#8221; facebook=&#8221;#&#8221;"],
+    ["Lucy Anderson", "[team_member img=&#8221;18&#8243; name=&#8221;Lucy Anderson&#8221; title=&#8221;CEO / FOUNDER&#8221; facebook="],
     ["Karen Lynn", "for long-term success.” Karen Lynn CEO &#038; Co-founder @ Company Our Core Values"],
     ["Tony Fred", "Passionate experts fueling our growth Tony Fred Editor-in-chief Founder and CEO, Tony is the driving force"],
     ["Allen Bryant", "aton ornare.&#8221; Allen Bryant [Avada Vegan Store] vegan products store"],

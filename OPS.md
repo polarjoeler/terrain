@@ -297,10 +297,13 @@ Lucy cannot run Ollama, but her `.env.local` pointed at `localhost`, so every st
 without the model reading its text: 35,293 live African stores by 2026-12-24. A 200-store sample found a
 real person in 18 of them (9%); the same test on 100 of Rex's stores found none.
 
-- **Read or not:** a nameless store the model has read has `contact_name_source = 'llm-none'`. NULL means unread.
+- **Read or not:** a nameless store has `contact_name_source = 'llm-none-all'` once the model has read all its saved text, and
+  `'llm-none'` if it read only the first 3,500 characters (everything before 2026-12-27). NULL means unread.
   Stores Rex crawled before this change also look unread, so always pass `--claimed-by` for the catch-up.
 - **Catch-up, on Rex** (saved text only, no crawling; stop and restart it freely):
   `node --env-file=.env.local scripts/contact-enrich.mjs --remine-names --claimed-by Peter-Johns-MacBook-Pro-2 --limit 40000 --concurrency 3`
+- **Second pass, on Rex** (the text after those 3,500 characters; also resumes):
+  `node --env-file=.env.local scripts/contact-enrich.mjs --remine-names --second-pass --limit 40000 --concurrency 3`
 - **Link, once per machine:** Ollama on Rex listens on localhost only. `tailscale serve --bg --tcp 11434 tcp://127.0.0.1:11434`
   on Rex opens it to our own Tailscale devices, not the internet. On Lucy, set `LOCAL_LLM_URL=http://<Rex's Tailscale IP>:11434/v1`.
   Undo with `tailscale serve --tcp=11434 off`.

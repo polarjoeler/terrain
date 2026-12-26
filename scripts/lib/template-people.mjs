@@ -8,7 +8,7 @@
 // sites. So each entry is a name plus the template's own words right after it, taken from the saved text
 // of unrelated stores. The same name followed by anything else is kept.
 const TEMPLATE_PEOPLE = [
-  ["troy gray", /^(?:" title=")?ceo \/ founder/],
+  ["troy gray", /^ceo \/ founder/],
   ["lucy anderson", /^ceo \/ founder/],
   ["mark jance", /^ceo \/ founder/],
   ["tony fred", /founder and (?:ceo|chief \w+), tony\b|توني، المؤسس وصاحب الرؤية|fondateur et visionnaire en chef, tony|officer emily is the heart and soul/],
@@ -85,7 +85,7 @@ export function isTemplatePerson(name, text) {
   let seen = 0;
   for (let i = t.indexOf(n); i >= 0; i = t.indexOf(n, i + n.length)) {
     seen++;
-    const after = t.slice(i + n.length, i + n.length + 120).trim();
+    const after = t.slice(i + n.length, i + n.length + 120).trim().replace(/^" title="/, "");   // page-builder markup
     if (signatures.some((re) => re.test(after))) return true;
     if (!FILLER_BIO.test(after)) return false;
   }
