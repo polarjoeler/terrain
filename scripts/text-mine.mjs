@@ -26,6 +26,7 @@
  * verified fact.
  */
 import postgres from "postgres";
+import { queueSql } from "./lib/text-mine-queue.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const has = (k) => process.argv.includes(k);
@@ -146,12 +147,7 @@ async function main() {
       return;
     }
 
-    const rows = await sql.unsafe(`SELECT domain, ${TEXT} AS text FROM imported_stores
-      WHERE published AND (live_status IS NULL OR live_status NOT IN ('dead','migrated'))
-        AND length(${TEXT}) > 400 AND text_mined_at IS NULL
-        ${countries.length ? `AND UPPER(country) = ANY(ARRAY[${countries.map((c) => `'${c}'`).join(",")}])` : ""}
-      ORDER BY estimated_monthly_sales DESC NULLS LAST
-      LIMIT ${Number(LIMIT)}`);
+    const rows = await sql.unsafe(queueSql(countries, LIMIT));
     if (!rows.length) { console.log("nothing to mine — every banked store is done."); return; }
     console.log(`text-mine: ${rows.length} store(s)${DRY ? " [DRY]" : ""} · ${MODEL} · banked text only, no network`);
 

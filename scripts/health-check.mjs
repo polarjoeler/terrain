@@ -10,6 +10,7 @@
 import postgres from "postgres";
 import { rollupFresh } from "./lib/work-ready.mjs";
 import { siteUpdate } from "./lib/site-update.mjs";
+import { textMineHealth } from "./lib/text-mine-queue.mjs";
 import { readFileSync, statSync } from "fs";
 import { homedir, hostname } from "os";
 import { execFileSync } from "child_process";
@@ -157,6 +158,16 @@ stallRule("woo-checkout", mins(e.woo), useRollup ? 260 : 200, e.woo_todo, 50);  
   try { log = readFileSync(process.env.CURRENT_PUBLISH_LOG || `${homedir()}/Library/Logs/current-publish.log`, "utf8"); } catch { /* no log = no update on record */ }
   const u = siteUpdate(log);
   add("current-site-update", u.ok, u.detail);
+}
+
+// 1f. text-mine (2-hourly) — failed on nearly every Rex run for three weeks in December 2026, unseen. Reads this machine's own
+//     runs, not the shared text_mined_at column: a second copy on another machine kept that looking fresh.
+{
+  const me = hostname().split(".")[0].toLowerCase();      // as heartbeat.mjs names it
+  const h = await sql`SELECT task, last_run, note FROM agent_heartbeat WHERE machine = ${me} AND task IN ('text-mine', 'text-mine-failed')`.catch(() => []);
+  const good = h.find((x) => x.task === "text-mine"), bad = h.find((x) => x.task === "text-mine-failed");
+  const r = textMineHealth({ okAge: mins(good?.last_run), okNote: good?.note, failAge: mins(bad?.last_run), failNote: bad?.note });
+  add("text-mine", r.ok, r.detail);
 }
 
 // 2. Known failure modes — oversized caches read whole into one string (the 512MB crash).
